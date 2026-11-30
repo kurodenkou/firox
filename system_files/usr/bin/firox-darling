@@ -284,8 +284,15 @@ f="$1/.init.pid"
 [ -f "$f" ] || exit 0
 pid=$(cat "$f" 2>/dev/null)
 case "$pid" in ''|*[!0-9]*) rm -f "$f"; echo "removed"; exit 0 ;; esac
-if [ -e "/proc/$pid/ns/mnt" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qi darling; then
-    exit 0
+# The same test as Darling's own launcher, with what any user may read: the
+# process exists, hasn't exited (a zombie), and is darlingserver. (Not its
+# namespace files: darlingserver runs as root, and they're closed to users.)
+if [ -d "/proc/$pid" ]; then
+    state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$pid/status" 2>/dev/null)
+    comm=$(cat "/proc/$pid/comm" 2>/dev/null)
+    if [ "$state" != Z ] && [ "$state" != X ] && [ "$comm" = darlingserver ]; then
+        exit 0
+    fi
 fi
 rm -f "$f" && echo "removed"
 """
