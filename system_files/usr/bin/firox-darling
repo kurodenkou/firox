@@ -337,7 +337,8 @@ def run(conf, app, quiet=False):
 # Runs inside Darling (its bash, which may be 3.2: no associative arrays):
 # attach the disk image, copy its apps out, install its packages, detach.
 # Tells the host what happened on lines of its own: VOLUME, COPIED, EXISTS,
-# WAITING (for the mount to finish), COPYING, BARE (a plain file, copied to the
+# WAITING and STILL (for the mount to finish), READING (the contents are
+# only visible through Linux's root), COPYING, BARE (a plain file, copied to the
 # staging folder), OTHER, PKG, INSTALLED, FAIL..., WARN.
 DMG_SCRIPT = r"""
 dmg=$1 dest=$2 replace=$3 packages=$4 stage=$5
@@ -370,13 +371,21 @@ fi
 [ -n "$vol" ] || { echo "FAILVOLUME"; exit 11; }
 echo "VOLUME $vol"
 # Darling's hdiutil prints the place first and finishes mounting in the
-# background (darling-dmg, through FUSE): wait for the contents to appear
+# background (darling-dmg, through FUSE): wait for the contents to appear.
+# darling-dmg mounts on the Linux side, at DPREFIX/Volumes/NAME, and
+# Darling's own /Volumes (a layered view of the prefix) may never show it:
+# look there through Linux's root too ($6), and read from whichever has it.
+alt="$6$vol"
+src=
 i=0
 while :; do
-    set -- "$vol"/*
-    [ $# -gt 0 ] && break           # (anything: the first may be a link that points nowhere)
+    for c in "$vol" "$alt"; do
+        set -- "$c"/*
+        if [ $# -gt 0 ]; then src=$c; break 2; fi   # (anything: the first may be a link that points nowhere)
+    done
     [ $i = 0 ] && echo "WAITING"
     i=$((i + 1))
+    [ $((i % 10)) = 0 ] && echo "STILL $i"
     if [ $i -gt 90 ]; then
         echo "FAILEMPTY"
         hdiutil detach "$vol" 1>&2 || echo "WARN detach"
@@ -384,7 +393,8 @@ while :; do
     fi
     sleep 1
 done
-for a in "$vol"/*.app "$vol"/*/*.app; do
+[ "$src" = "$vol" ] || echo "READING $src"
+for a in "$src"/*.app "$src"/*/*.app; do
     name=${a##*/}
     if [ -e "$dest/$name" ]; then
         if [ "$replace" = 1 ]; then rm -rf "$dest/$name"; else echo "EXISTS $name"; continue; fi
@@ -394,7 +404,7 @@ for a in "$vol"/*.app "$vol"/*/*.app; do
 done
 # everything else at the top: plain files go to the host to look at (a bare
 # program gets an .app made for it there); other folders are only named
-for f in "$vol"/*; do
+for f in "$src"/*; do
     [ -L "$f" ] && continue
     name=${f##*/}
     case "$name" in .*|*.app|*.pkg|*.mpkg) continue ;; esac
@@ -405,7 +415,7 @@ for f in "$vol"/*; do
         [ -e "$1" ] || echo "OTHER $name"
     fi
 done
-for p in "$vol"/*.pkg "$vol"/*.mpkg; do
+for p in "$src"/*.pkg "$src"/*.mpkg; do
     echo "PKG ${p##*/}"
     if [ "$packages" = 1 ]; then
         if installer -pkg "$p" -target / 1>&2; then echo "INSTALLED ${p##*/}"; else echo "FAILPKG ${p##*/}"; fi
@@ -570,7 +580,8 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
     argv = ["podman", "exec", "--user", f"{os.getuid()}:{os.getgid()}", "--env", f"DPREFIX={prefix}",
             "--workdir", home, conf["container"], conf["darling"], "shell", "/bin/bash", "-c", DMG_SCRIPT,
             "firox-dmg", darling_path(conf, prefix, dmg), darling_path(conf, prefix, dest),
-            "1" if replace else "0", "1" if packages else "0", darling_path(conf, prefix, stage)]
+            "1" if replace else "0", "1" if packages else "0", darling_path(conf, prefix, stage),
+            conf["linux_root"].rstrip("/") + os.path.realpath(prefix)]
     if clear_stale(conf, prefix):
         say("Cleared what an earlier Darling, stopped with its container, left behind")
     say(f"Opening {os.path.basename(dmg)} with Darling…")
@@ -578,7 +589,7 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
     bare, stuck, namespace_trouble = [], False, False
     watch = CopyWatch(say)
     with open(r.log, "w") as log:
-        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-7] + ['SCRIPT'] + argv[-6:])}\n")
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-8] + ['SCRIPT'] + argv[-7:])}\n")
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -620,6 +631,10 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                     r.failed.append((what, "Darling's installer failed"))
                 elif kind == "WAITING":
                     say("Waiting for Darling to finish opening the disk image…")
+                elif kind == "STILL":
+                    say(f"Still waiting for the disk image's contents ({what} s; giving up at 90 s)")
+                elif kind == "READING":
+                    say(f"Reading the disk image through Linux's side ({what}): Darling's /Volumes doesn't show it")
                 elif kind == "FAILEMPTY":
                     r.failed.append((os.path.basename(dmg), "Darling opened the disk image, but its contents never "
                                      "appeared (Darling's disk image driver didn't finish mounting it)"))
