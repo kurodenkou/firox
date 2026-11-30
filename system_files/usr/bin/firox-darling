@@ -275,6 +275,32 @@ def ready_container(conf):
     return None
 
 
+# A Darling still running writes its pid to DPREFIX/.init.pid. When the
+# container stops (a restart, podman stop), the file stays behind, and older
+# Darling builds then try to join that gone process: "Cannot open mnt
+# namespace file". Newer ones clean it up themselves.
+STALE_CHECK = r"""
+f="$1/.init.pid"
+[ -f "$f" ] || exit 0
+pid=$(cat "$f" 2>/dev/null)
+case "$pid" in ''|*[!0-9]*) rm -f "$f"; echo "removed"; exit 0 ;; esac
+if [ -e "/proc/$pid/ns/mnt" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qi darling; then
+    exit 0
+fi
+rm -f "$f" && echo "removed"
+"""
+
+
+def clear_stale(conf, prefix):
+    """Remove a .init.pid left by a Darling that's gone (see STALE_CHECK). True if one was."""
+    try:
+        p = subprocess.run(["podman", "exec", "--user", f"{os.getuid()}:{os.getgid()}", conf["container"],
+                            "sh", "-c", STALE_CHECK, "sh", prefix], capture_output=True, text=True, timeout=30)
+        return "removed" in p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run(conf, app, quiet=False):
     """Open APP and wait for it; say so (a notification) if it couldn't start or failed."""
     problem = ready_container(conf)
@@ -282,6 +308,7 @@ def run(conf, app, quiet=False):
         notify(f"Couldn't open {app.name}", problem)
         return 1
     os.makedirs(LOG_DIR, exist_ok=True)
+    clear_stale(conf, expand(app_settings(conf, app)["prefix"]))
     argv = command(conf, app)
     started = time.monotonic()
     with open(log_path(app), "w") as log:
@@ -491,9 +518,11 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
             "--workdir", home, conf["container"], conf["darling"], "shell", "/bin/bash", "-c", DMG_SCRIPT,
             "firox-dmg", darling_path(conf, prefix, dmg), darling_path(conf, prefix, dest),
             "1" if replace else "0", "1" if packages else "0", darling_path(conf, prefix, stage)]
+    if clear_stale(conf, prefix):
+        say("Cleared what an earlier Darling, stopped with its container, left behind")
     say(f"Opening {os.path.basename(dmg)} with Darling…")
     rc = 1
-    bare, stuck = [], False
+    bare, stuck, namespace_trouble = [], False, False
     with open(r.log, "w") as log:
         log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-7] + ['SCRIPT'] + argv[-6:])}\n")
         try:
@@ -539,6 +568,7 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                 elif kind == "WARN":
                     stuck = True
                 elif line.strip():
+                    namespace_trouble = namespace_trouble or "namespace file" in line
                     say(line.strip())
             rc = proc.wait()
         except OSError as e:
@@ -546,6 +576,9 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
             r.failed.append(("Darling", str(e)))
     if stuck and r.volume:
         say(unmount(conf, prefix, r.volume))
+    if rc not in (0, 10, 11, 12) and not r.failed and namespace_trouble:
+        r.failed.append(("Darling", "it couldn't join its running container (\"Cannot open mnt namespace file\"). "
+                         f"Stop it and try again: podman exec {conf['container']} {conf['darling']} shutdown"))
     if rc not in (0, 10, 11, 12) and not r.failed:
         r.failed.append(("Darling", f"stopped with exit status {rc}"))
     # plain files: a program (Mach-O, or an executable script) becomes an app of
