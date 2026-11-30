@@ -98,6 +98,17 @@ HIDDEN = {
     "system-config-printer.desktop",     # "Print Settings": Printers and Faxes opens it (Advanced…)
 }
 
+def uses_darling():
+    """Show macOS Apps (firox-darling) only to people with Darling or macOS apps."""
+    home = os.path.expanduser("~")
+    if any(os.path.exists(os.path.join(home, p)) for p in (".darling", ".config/firox/darling.json")):
+        return True
+    try:
+        return any(n.endswith(".app") for n in os.listdir(os.path.join(home, "Applications")))
+    except OSError:
+        return False
+
+
 # Freedesktop main categories -> XP-ish folder names, in display order.
 CATEGORIES = [
     ("Utility", "Accessories", "applications-accessories"),
@@ -562,10 +573,13 @@ class StartMenu(Gtk.Window):
 
     def _all_apps(self):
         apps = []
+        mac = uses_darling()
         for info in Gio.AppInfo.get_all():
             if not hasattr(info, "get_categories") or not info.should_show():
                 continue
             if (info.get_id() or "") in HIDDEN:
+                continue
+            if info.get_id() == "firox-macos-apps.desktop" and not mac:
                 continue
             apps.append(info)
         apps.sort(key=lambda i: i.get_display_name().lower())
@@ -581,6 +595,8 @@ class StartMenu(Gtk.Window):
         cats = (info.get_categories() or "").split(";")
         if "X-Firox-Windows" in cats:
             return "Windows Programs"            # launchers made for .exe files
+        if "X-Firox-macOS" in cats:
+            return "macOS Apps"                  # firox-darling and the apps it adds
         for key, label, _ in CATEGORIES:
             if key in cats:
                 return label
@@ -610,9 +626,9 @@ class StartMenu(Gtk.Window):
         groups = {}
         for info in apps:
             groups.setdefault(self._group_of(info), []).append(info)
-        order = ["Web Apps", "Android Apps", "Windows Programs"] + [c[1] for c in CATEGORIES] + ["Other"]
+        order = ["Web Apps", "Android Apps", "Windows Programs", "macOS Apps"] + [c[1] for c in CATEGORIES] + ["Other"]
         icons = {"Web Apps": "applications-internet", "Android Apps": "waydroid", "Windows Programs": "wine-launcher",
-                 "Other": "applications-other"}
+                 "macOS Apps": "system-run", "Other": "applications-other"}
         icons.update({label: icon for _, label, icon in CATEGORIES})
         for name in order:
             members = groups.get(name)

@@ -396,6 +396,7 @@ darling ACTION="shell":
             echo
             echo "Darling is ready. Open Start -> macOS Terminal (Darling), or run: ujust darling"
             echo "The first start sets up your macOS files in ~/.darling, which takes a minute."
+            echo "macOS apps with windows: put them in ~/Applications and open Start -> macOS Apps (Darling)."
             ;;
         shell)
             need_box
