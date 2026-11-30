@@ -39,6 +39,7 @@ import re
 import shlex
 import shutil
 import struct
+import tempfile
 import subprocess
 import sys
 import threading
@@ -309,9 +310,10 @@ def run(conf, app, quiet=False):
 # Runs inside Darling (its bash, which may be 3.2: no associative arrays):
 # attach the disk image, copy its apps out, install its packages, detach.
 # Tells the host what happened on lines of its own: VOLUME, COPIED, EXISTS,
-# PKG, INSTALLED, FAIL..., WARN.
+# BARE (a plain file, copied to the staging folder), OTHER, PKG, INSTALLED,
+# FAIL..., WARN.
 DMG_SCRIPT = r"""
-dmg=$1 dest=$2 replace=$3 packages=$4
+dmg=$1 dest=$2 replace=$3 packages=$4 stage=$5
 nl='
 '
 shopt -s nullglob
@@ -324,12 +326,25 @@ for v in /Volumes/*; do
 done
 [ -n "$vol" ] || { echo "FAILVOLUME"; exit 11; }
 echo "VOLUME $vol"
-for a in "$vol"/*.app; do
+for a in "$vol"/*.app "$vol"/*/*.app; do
     name=${a##*/}
     if [ -e "$dest/$name" ]; then
         if [ "$replace" = 1 ]; then rm -rf "$dest/$name"; else echo "EXISTS $name"; continue; fi
     fi
     if cp -R "$a" "$dest/"; then echo "COPIED $name"; else echo "FAILCOPY $name"; fi
+done
+# everything else at the top: plain files go to the host to look at (a bare
+# program gets an .app made for it there); other folders are only named
+for f in "$vol"/*; do
+    [ -L "$f" ] && continue
+    name=${f##*/}
+    case "$name" in .*|*.app|*.pkg|*.mpkg) continue ;; esac
+    if [ -f "$f" ]; then
+        if cp "$f" "$stage/"; then echo "BARE $name"; else echo "FAILCOPY $name"; fi
+    elif [ -d "$f" ]; then
+        set -- "$f"/*.app
+        [ -e "$1" ] || echo "OTHER $name"
+    fi
 done
 for p in "$vol"/*.pkg "$vol"/*.mpkg; do
     echo "PKG ${p##*/}"
@@ -345,13 +360,50 @@ exit 0
 class DmgResult:
     def __init__(self):
         self.copied, self.exists, self.packages, self.installed, self.linked = [], [], [], [], []
+        self.wrapped, self.others = [], []     # bare programs made into apps; files left alone
         self.failed = []                # (what, why) for people
         self.volume = ""
         self.log = ""
 
     @property
     def ok(self):
-        return bool(self.copied or self.installed or self.linked) and not self.failed
+        return bool(self.copied or self.installed or self.linked or self.wrapped) and not self.failed
+
+
+MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")
+FAT = (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")      # universal (several processors)
+
+
+def is_program(path):
+    """A macOS program: a Mach-O binary (universal ones too), or a script with #! that can run."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8)
+    except OSError:
+        return False
+    if head[:4] in MACHO:
+        return True
+    if head[:4] in FAT:
+        # (Java class files start the same way; there, the next number is a version, 45 or more)
+        return len(head) == 8 and struct.unpack(">I", head[4:8])[0] < 30
+    return head[:2] == b"#!" and os.access(path, os.X_OK)
+
+
+def wrap_program(src, dest, app_name):
+    """Make DEST/APP_NAME, an .app holding the program SRC, so it can be opened like any app."""
+    app = os.path.join(dest, app_name)
+    shutil.rmtree(app, ignore_errors=True)
+    if os.path.lexists(app):
+        os.unlink(app)
+    exe = app_name[:-4]
+    os.makedirs(os.path.join(app, "Contents", "MacOS"))
+    shutil.copy2(src, os.path.join(app, "Contents", "MacOS", exe))
+    os.chmod(os.path.join(app, "Contents", "MacOS", exe), 0o755)
+    ident = re.sub(r"[^A-Za-z0-9.-]+", "-", exe).strip("-") or "program"
+    with open(os.path.join(app, "Contents", "Info.plist"), "wb") as fh:
+        plistlib.dump({"CFBundleName": exe, "CFBundleExecutable": exe, "CFBundlePackageType": "APPL",
+                       "CFBundleIdentifier": f"org.firox.darling.wrapped.{ident}",
+                       "CFBundleInfoDictionaryVersion": "6.0"}, fh)
 
 
 def install_dmg(conf, dmg, replace=False, packages=True, say=print):
@@ -383,14 +435,16 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
     prefix = expand(conf["prefix"])
     prefix_apps = os.path.join(prefix, "Applications")
     before = set(os.listdir(prefix_apps)) if os.path.isdir(prefix_apps) else set()
+    stage = tempfile.mkdtemp(prefix="stage-", dir=LOG_DIR)      # (in your home: the container sees it)
     argv = ["podman", "exec", "--user", f"{os.getuid()}:{os.getgid()}", "--env", f"DPREFIX={prefix}",
             "--workdir", home, conf["container"], conf["darling"], "shell", "/bin/bash", "-c", DMG_SCRIPT,
             "firox-dmg", darling_path(conf, prefix, dmg), darling_path(conf, prefix, dest),
-            "1" if replace else "0", "1" if packages else "0"]
+            "1" if replace else "0", "1" if packages else "0", darling_path(conf, prefix, stage)]
     say(f"Opening {os.path.basename(dmg)} with Darling…")
     rc = 1
+    bare = []
     with open(r.log, "w") as log:
-        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-6] + ['SCRIPT'] + argv[-5:])}\n")
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-7] + ['SCRIPT'] + argv[-6:])}\n")
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -407,6 +461,10 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                 elif kind == "EXISTS":
                     r.exists.append(what)
                     say(f"{what} is already in {dest.replace(home, '~', 1)}: left as it is")
+                elif kind == "BARE":
+                    bare.append(what)
+                elif kind == "OTHER":
+                    r.others.append(what + "/")
                 elif kind == "PKG":
                     r.packages.append(what)
                     say(f"Installing {what}…" if packages else f"Found the installer {what} (not run)")
@@ -431,6 +489,26 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
             r.failed.append(("Darling", str(e)))
     if rc not in (0, 10, 11) and not r.failed:
         r.failed.append(("Darling", f"stopped with exit status {rc}"))
+    # plain files: a program (Mach-O, or an executable script) becomes an app of
+    # its own, so macOS Apps can open it; anything else is only named
+    for name in bare:
+        src = os.path.join(stage, name)
+        if not is_program(src):
+            r.others.append(name)
+            continue
+        app_name = (os.path.splitext(name)[0] if name.endswith((".command", ".sh", ".tool")) else name) + ".app"
+        if os.path.lexists(os.path.join(dest, app_name)) and not replace:
+            r.exists.append(app_name)
+            say(f"{app_name} is already in {dest.replace(home, '~', 1)}: left as it is")
+            continue
+        try:
+            wrap_program(src, dest, app_name)
+        except OSError as e:
+            r.failed.append((name, f"couldn't be made into an app ({e.strerror})"))
+            continue
+        r.wrapped.append(app_name)
+        say(f"{name} is a program on its own: made {app_name} for it")
+    shutil.rmtree(stage, ignore_errors=True)
     # apps a package installed into Darling's macOS files: link them where macOS Apps looks
     if os.path.isdir(prefix_apps):
         for name in sorted(set(os.listdir(prefix_apps)) - before):
@@ -449,11 +527,11 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
 
 def dmg_summary(r, dest_name="Applications"):
     """(title, body) for people."""
-    added = r.copied + r.linked
+    added = r.copied + r.linked + r.wrapped
     if r.ok:
         title = f"Added {', '.join(a[:-4] if a.endswith('.app') else a for a in added)}" if added else \
             f"Installed {', '.join(r.installed)}"
-        body = "Open it in macOS Apps." if added else \
+        body = f"Open {'them' if len(added) > 1 else 'it'} in macOS Apps." if added else \
             "It was installed into Darling's macOS files, but no app was added to the Applications folder."
     elif r.failed:
         title = "Couldn't install everything" if added else "Couldn't install it"
@@ -466,7 +544,16 @@ def dmg_summary(r, dest_name="Applications"):
         body = f"The disk image has {', '.join(r.packages)}, which wasn't run."
     else:
         title = "Nothing to install"
-        body = "The disk image has no app (.app) or installer package (.pkg) at the top."
+        body = ("The disk image has no app, program or installer package"
+                + (f", only {', '.join(r.others[:6])}" + (" …" if len(r.others) > 6 else "") if r.others else "")
+                + ".")
+        return title, body
+    if r.others and (r.ok or r.exists):
+        body += f" Also on the disk image, not installed: {', '.join(r.others[:6])}" + \
+            (" …" if len(r.others) > 6 else "") + "."
+    if r.wrapped:
+        body += " (A program without an app around it: if it's a command-line tool, it shows nothing; its " \
+                "output is in its log.)"
     return title, body
 
 
@@ -704,6 +791,10 @@ def gui(dmgs=None):
             f.add_pattern("*.DMG")
             f.add_mime_type("application/x-apple-diskimage")
             d.add_filter(f)
+            everything = Gtk.FileFilter()
+            everything.set_name("All files")
+            everything.add_pattern("*")
+            d.add_filter(everything)
             downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
             if downloads and os.path.isdir(downloads):
                 d.set_current_folder(downloads)
@@ -714,7 +805,7 @@ def gui(dmgs=None):
         def on_drop(self, _w, _ctx, _x, _y, data, _info, _time):
             for uri in data.get_uris() or []:
                 path = Gio.File.new_for_uri(uri).get_path()
-                if path and path.lower().endswith(".dmg"):
+                if path and os.path.isfile(path):          # (downloads don't always end in .dmg)
                     Installer(self.get_application(), path, self)
 
         # -- contents
