@@ -491,6 +491,22 @@ class CopyWatch:
             last = done
 
 
+def fuse_problem(conf):
+    """Darling opens disk images with darling-dmg, a FUSE program, which needs
+    fusermount in the container; without it, it says "disk mounted" and the
+    disk image stays empty. None, or what to do."""
+    try:
+        p = subprocess.run(["podman", "exec", conf["container"], "sh", "-c", "command -v fusermount"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None                     # (can't tell: let Darling try)
+    if p.returncode == 0:
+        return None
+    return (f"the container \"{conf['container']}\" has no fusermount, which Darling needs to open disk images. "
+            "Install FUSE in it, then try again. Ubuntu or Debian: "
+            f"distrobox enter {conf['container']} -- sudo apt install fuse   (Fedora: sudo dnf install fuse)")
+
+
 def unmount(conf, prefix, volume):
     """Close a disk image hdiutil detach couldn't (it runs fusermount, which a
     container may lack): unmount it from the container's side, where it's
@@ -508,7 +524,7 @@ def unmount(conf, prefix, volume):
         pass
     return ("Couldn't close the disk image: the container has no fusermount, which Darling's hdiutil uses. "
             "It stays open until the container stops (podman stop " + conf["container"] + "). To fix it for "
-            "good, install FUSE in the container (Ubuntu or Debian: sudo apt install fuse3).")
+            "good, install FUSE in the container (Ubuntu or Debian: sudo apt install fuse).")
 
 
 MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")
@@ -560,6 +576,10 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
         r.failed.append((os.path.basename(dmg), "there's no such file"))
         return r
     problem = ready_container(conf)
+    if problem:
+        r.failed.append(("Darling", problem))
+        return r
+    problem = fuse_problem(conf)
     if problem:
         r.failed.append(("Darling", problem))
         return r
@@ -637,7 +657,8 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                     say(f"Reading the disk image through Linux's side ({what}): Darling's /Volumes doesn't show it")
                 elif kind == "FAILEMPTY":
                     r.failed.append((os.path.basename(dmg), "Darling opened the disk image, but its contents never "
-                                     "appeared (Darling's disk image driver didn't finish mounting it)"))
+                                     "appeared (Darling's disk image driver didn't finish mounting it; "
+                                     "check that FUSE is installed in the container)"))
                 elif kind == "WARN":
                     stuck = True
                 elif line.strip():

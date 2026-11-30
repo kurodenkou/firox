@@ -344,9 +344,10 @@ darling ACTION="shell":
             || { echo "The download doesn't match Darling's published checksum: not installing it."; exit 1; }
         python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
             "${dir}/${ZIP}" "${dir}/debs"
+        # (fuse: fusermount, which Darling's hdiutil needs to open .dmg files)
         echo "Installing Darling in its container (a few minutes)..."
         as_root env DEBIAN_FRONTEND=noninteractive \
-            sh -c 'apt-get update -qq && apt-get install -y -qq "$@" >/dev/null' sh "${dir}"/debs/*/*.deb
+            sh -c 'apt-get update -qq && apt-get install -y -qq "$@" >/dev/null' sh "${dir}"/debs/*/*.deb fuse
     }
 
     case "{{ ACTION }}" in
