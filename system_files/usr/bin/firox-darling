@@ -337,7 +337,7 @@ def run(conf, app, quiet=False):
 # Runs inside Darling (its bash, which may be 3.2: no associative arrays):
 # attach the disk image, copy its apps out, install its packages, detach.
 # Tells the host what happened on lines of its own: VOLUME, COPIED, EXISTS,
-# WAITING (for the mount to finish), BARE (a plain file, copied to the
+# WAITING (for the mount to finish), COPYING, BARE (a plain file, copied to the
 # staging folder), OTHER, PKG, INSTALLED, FAIL..., WARN.
 DMG_SCRIPT = r"""
 dmg=$1 dest=$2 replace=$3 packages=$4 stage=$5
@@ -389,6 +389,7 @@ for a in "$vol"/*.app "$vol"/*/*.app; do
     if [ -e "$dest/$name" ]; then
         if [ "$replace" = 1 ]; then rm -rf "$dest/$name"; else echo "EXISTS $name"; continue; fi
     fi
+    echo "COPYING $name"
     if cp -R "$a" "$dest/"; then echo "COPIED $name"; else echo "FAILCOPY $name"; fi
 done
 # everything else at the top: plain files go to the host to look at (a bare
@@ -426,6 +427,58 @@ class DmgResult:
     @property
     def ok(self):
         return bool(self.copied or self.installed or self.linked or self.wrapped) and not self.failed
+
+
+def size_text(n):
+    for unit, scale in (("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if n >= scale:
+            return f"{n / scale:.1f} {unit}" if n < 10 * scale else f"{n / scale:.0f} {unit}"
+    return f"{n} bytes"
+
+
+class CopyWatch:
+    """While Darling copies an app out of a disk image (slow, and silent),
+    say every few seconds how much has arrived."""
+    EVERY = 5
+
+    def __init__(self, say):
+        self.say, self.path, self.thread = say, None, None
+        self.stopped = threading.Event()
+
+    def start(self, path):
+        self.stop()
+        self.path, self.stopped = path, threading.Event()
+        self.say(f"Copying {os.path.basename(path)}… (big apps take minutes: Darling reads the disk image slowly)")
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.thread:
+            self.stopped.set()
+            self.thread.join(2)
+            self.thread = None
+
+    def size(self):
+        total = 0
+        for root, dirs, files in os.walk(self.path):
+            for name in files + dirs:
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    pass
+        return total
+
+    def loop(self):
+        started, last = time.monotonic(), -1
+        while not self.stopped.wait(self.EVERY):
+            done = self.size()
+            if done != last:
+                took = time.monotonic() - started
+                self.say(f"Copying {os.path.basename(self.path)}: {size_text(done)} so far"
+                         + (f" ({size_text(done / took)}/s)" if took > 0 and done else ""))
+            else:
+                self.say(f"Copying {os.path.basename(self.path)}: still {size_text(done)}, waiting on Darling…")
+            last = done
 
 
 def unmount(conf, prefix, volume):
@@ -523,6 +576,7 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
     say(f"Opening {os.path.basename(dmg)} with Darling…")
     rc = 1
     bare, stuck, namespace_trouble = [], False, False
+    watch = CopyWatch(say)
     with open(r.log, "w") as log:
         log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-7] + ['SCRIPT'] + argv[-6:])}\n")
         try:
@@ -535,7 +589,10 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                 if kind == "VOLUME":
                     r.volume = what
                     say(f"Opened the disk image ({what})")
+                elif kind == "COPYING":
+                    watch.start(os.path.join(dest, what))
                 elif kind == "COPIED":
+                    watch.stop()
                     r.copied.append(what)
                     say(f"Copied {what}")
                 elif kind == "EXISTS":
@@ -557,6 +614,7 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                     r.failed.append((os.path.basename(dmg), "the disk image opened, but Firox couldn't find where "
                                      "(hdiutil's output is in the details)"))
                 elif kind == "FAILCOPY":
+                    watch.stop()
                     r.failed.append((what, "couldn't be copied"))
                 elif kind == "FAILPKG":
                     r.failed.append((what, "Darling's installer failed"))
@@ -571,6 +629,7 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                     namespace_trouble = namespace_trouble or "namespace file" in line
                     say(line.strip())
             rc = proc.wait()
+            watch.stop()
         except OSError as e:
             log.write(f"{e}\n")
             r.failed.append(("Darling", str(e)))
