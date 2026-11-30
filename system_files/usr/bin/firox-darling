@@ -319,11 +319,27 @@ nl='
 shopt -s nullglob
 had=$nl
 for v in /Volumes/*; do had="$had$v$nl"; done
-hdiutil attach "$dmg" 1>&2 || { echo "FAILATTACH"; exit 10; }
+out=$(hdiutil attach "$dmg") || { printf '%s\n' "$out" 1>&2; echo "FAILATTACH"; exit 10; }
+printf '%s\n' "$out" 1>&2
+# where it opened: the /Volumes/... path hdiutil prints (on a line of its own,
+# or at the end of a "/dev/disk2s1 Apple_HFS /Volumes/Name" line)...
 vol=
-for v in /Volumes/*; do
-    case "$had" in *"$nl$v$nl"*) ;; *) vol=$v ;; esac
-done
+while IFS= read -r line; do
+    case "$line" in
+        */Volumes/*)
+            v="/Volumes/${line#*/Volumes/}"
+            while [ "${v% }" != "$v" ] || [ "${v%	}" != "$v" ]; do v=${v% }; v=${v%	}; done
+            [ -d "$v" ] && vol=$v ;;
+    esac
+done <<EOF
+$out
+EOF
+# ...else whichever folder in /Volumes is new
+if [ -z "$vol" ]; then
+    for v in /Volumes/*; do
+        case "$had" in *"$nl$v$nl"*) ;; *) vol=$v ;; esac
+    done
+fi
 [ -n "$vol" ] || { echo "FAILVOLUME"; exit 11; }
 echo "VOLUME $vol"
 for a in "$vol"/*.app "$vol"/*/*.app; do
@@ -474,7 +490,8 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                 elif kind == "FAILATTACH":
                     r.failed.append((os.path.basename(dmg), "Darling couldn't open the disk image (hdiutil attach)"))
                 elif kind == "FAILVOLUME":
-                    r.failed.append((os.path.basename(dmg), "the disk image opened, but no volume appeared"))
+                    r.failed.append((os.path.basename(dmg), "the disk image opened, but Firox couldn't find where "
+                                     "(hdiutil's output is in the details)"))
                 elif kind == "FAILCOPY":
                     r.failed.append((what, "couldn't be copied"))
                 elif kind == "FAILPKG":
