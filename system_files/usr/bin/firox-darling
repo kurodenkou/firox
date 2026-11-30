@@ -310,8 +310,8 @@ def run(conf, app, quiet=False):
 # Runs inside Darling (its bash, which may be 3.2: no associative arrays):
 # attach the disk image, copy its apps out, install its packages, detach.
 # Tells the host what happened on lines of its own: VOLUME, COPIED, EXISTS,
-# BARE (a plain file, copied to the staging folder), OTHER, PKG, INSTALLED,
-# FAIL..., WARN.
+# WAITING (for the mount to finish), BARE (a plain file, copied to the
+# staging folder), OTHER, PKG, INSTALLED, FAIL..., WARN.
 DMG_SCRIPT = r"""
 dmg=$1 dest=$2 replace=$3 packages=$4 stage=$5
 nl='
@@ -342,6 +342,21 @@ if [ -z "$vol" ]; then
 fi
 [ -n "$vol" ] || { echo "FAILVOLUME"; exit 11; }
 echo "VOLUME $vol"
+# Darling's hdiutil prints the place first and finishes mounting in the
+# background (darling-dmg, through FUSE): wait for the contents to appear
+i=0
+while :; do
+    set -- "$vol"/*
+    [ $# -gt 0 ] && break           # (anything: the first may be a link that points nowhere)
+    [ $i = 0 ] && echo "WAITING"
+    i=$((i + 1))
+    if [ $i -gt 90 ]; then
+        echo "FAILEMPTY"
+        hdiutil detach "$vol" 1>&2 || echo "WARN detach"
+        exit 12
+    fi
+    sleep 1
+done
 for a in "$vol"/*.app "$vol"/*/*.app; do
     name=${a##*/}
     if [ -e "$dest/$name" ]; then
@@ -384,6 +399,26 @@ class DmgResult:
     @property
     def ok(self):
         return bool(self.copied or self.installed or self.linked or self.wrapped) and not self.failed
+
+
+def unmount(conf, prefix, volume):
+    """Close a disk image hdiutil detach couldn't (it runs fusermount, which a
+    container may lack): unmount it from the container's side, where it's
+    DPREFIX/Volumes/NAME. What happened, for people."""
+    linux = os.path.join(prefix, volume.lstrip("/"))      # /Volumes/X -> ~/.darling/Volumes/X
+    script = ('for t in "fusermount3 -u" "fusermount -u" "umount"; do '
+              '  command -v ${t%% *} >/dev/null 2>&1 && $t "$1" 2>/dev/null && { echo "$t"; exit 0; }; '
+              'done; exit 1')
+    try:
+        p = subprocess.run(["podman", "exec", "--user", f"{os.getuid()}:{os.getgid()}", conf["container"],
+                            "sh", "-c", script, "sh", linux], capture_output=True, text=True, timeout=60)
+        if p.returncode == 0:
+            return f"Closed the disk image ({p.stdout.strip().split()[0]} in the container)"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ("Couldn't close the disk image: the container has no fusermount, which Darling's hdiutil uses. "
+            "It stays open until the container stops (podman stop " + conf["container"] + "). To fix it for "
+            "good, install FUSE in the container (Ubuntu or Debian: sudo apt install fuse3).")
 
 
 MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")
@@ -458,7 +493,7 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
             "1" if replace else "0", "1" if packages else "0", darling_path(conf, prefix, stage)]
     say(f"Opening {os.path.basename(dmg)} with Darling…")
     rc = 1
-    bare = []
+    bare, stuck = [], False
     with open(r.log, "w") as log:
         log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-7] + ['SCRIPT'] + argv[-6:])}\n")
         try:
@@ -496,15 +531,22 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
                     r.failed.append((what, "couldn't be copied"))
                 elif kind == "FAILPKG":
                     r.failed.append((what, "Darling's installer failed"))
+                elif kind == "WAITING":
+                    say("Waiting for Darling to finish opening the disk image…")
+                elif kind == "FAILEMPTY":
+                    r.failed.append((os.path.basename(dmg), "Darling opened the disk image, but its contents never "
+                                     "appeared (Darling's disk image driver didn't finish mounting it)"))
                 elif kind == "WARN":
-                    say("(Darling couldn't close the disk image; it closes when Darling stops)")
+                    stuck = True
                 elif line.strip():
                     say(line.strip())
             rc = proc.wait()
         except OSError as e:
             log.write(f"{e}\n")
             r.failed.append(("Darling", str(e)))
-    if rc not in (0, 10, 11) and not r.failed:
+    if stuck and r.volume:
+        say(unmount(conf, prefix, r.volume))
+    if rc not in (0, 10, 11, 12) and not r.failed:
         r.failed.append(("Darling", f"stopped with exit status {rc}"))
     # plain files: a program (Mach-O, or an executable script) becomes an app of
     # its own, so macOS Apps can open it; anything else is only named
