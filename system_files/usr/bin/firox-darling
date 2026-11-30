@@ -7,6 +7,11 @@ and opens them with Darling, inside the container Darling is installed in.
     firox-darling run APP.app     open one app (what the window and the Start
                                   menu entries run); its output goes to
                                   ~/.cache/firox-darling/APP.log
+    firox-darling install X.dmg   copy the apps on a macOS disk image into
+                                  ~/Applications, with Darling's hdiutil (and
+                                  run the .pkg installers on it in Darling);
+                                  --replace: replace apps already there,
+                                  --no-packages: don't run .pkg installers
     firox-darling list            the apps found, with the command each runs
     firox-darling set KEY VALUE   a setting: container, darling, prefix,
                                   software_gl (1/0), folders (a:b), linux_root
@@ -36,6 +41,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 CONF_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
@@ -255,16 +261,25 @@ def log_path(app):
     return os.path.join(LOG_DIR, f"{app.slug}.log")
 
 
-def run(conf, app, quiet=False):
-    """Open APP and wait for it; say so (a notification) if it couldn't start or failed."""
+def ready_container(conf):
+    """Start Darling's container if it's stopped. None, or what's wrong."""
     state = container_state(conf["container"])
-    if state in ("missing", "no-podman"):
-        notify(f"Couldn't open {app.name}",
-               f"There's no container called \"{conf['container']}\". Choose Darling's container in "
-               "macOS Apps → Settings, or install Darling: ujust darling install")
-        return 1
+    if state == "no-podman":
+        return "podman is missing, and Darling's container needs it."
+    if state == "missing":
+        return (f"There's no container called \"{conf['container']}\". Choose Darling's container in "
+                "macOS Apps → Settings, or install Darling: ujust darling install")
     if state == "stopped":
         subprocess.run(["podman", "start", conf["container"]], capture_output=True, timeout=120)
+    return None
+
+
+def run(conf, app, quiet=False):
+    """Open APP and wait for it; say so (a notification) if it couldn't start or failed."""
+    problem = ready_container(conf)
+    if problem:
+        notify(f"Couldn't open {app.name}", problem)
+        return 1
     os.makedirs(LOG_DIR, exist_ok=True)
     argv = command(conf, app)
     started = time.monotonic()
@@ -287,6 +302,172 @@ def run(conf, app, quiet=False):
         notify(f"{app.name} {'couldn' + chr(39) + 't start' if quick else 'closed with an error'} (exit {rc})",
                (lines[-1][:200] if lines else "") + f"\nDetails: {log_path(app)}")
     return rc
+
+
+# ------------------------------------------------------ installing .dmgs --
+
+# Runs inside Darling (its bash, which may be 3.2: no associative arrays):
+# attach the disk image, copy its apps out, install its packages, detach.
+# Tells the host what happened on lines of its own: VOLUME, COPIED, EXISTS,
+# PKG, INSTALLED, FAIL..., WARN.
+DMG_SCRIPT = r"""
+dmg=$1 dest=$2 replace=$3 packages=$4
+nl='
+'
+shopt -s nullglob
+had=$nl
+for v in /Volumes/*; do had="$had$v$nl"; done
+hdiutil attach "$dmg" 1>&2 || { echo "FAILATTACH"; exit 10; }
+vol=
+for v in /Volumes/*; do
+    case "$had" in *"$nl$v$nl"*) ;; *) vol=$v ;; esac
+done
+[ -n "$vol" ] || { echo "FAILVOLUME"; exit 11; }
+echo "VOLUME $vol"
+for a in "$vol"/*.app; do
+    name=${a##*/}
+    if [ -e "$dest/$name" ]; then
+        if [ "$replace" = 1 ]; then rm -rf "$dest/$name"; else echo "EXISTS $name"; continue; fi
+    fi
+    if cp -R "$a" "$dest/"; then echo "COPIED $name"; else echo "FAILCOPY $name"; fi
+done
+for p in "$vol"/*.pkg "$vol"/*.mpkg; do
+    echo "PKG ${p##*/}"
+    if [ "$packages" = 1 ]; then
+        if installer -pkg "$p" -target / 1>&2; then echo "INSTALLED ${p##*/}"; else echo "FAILPKG ${p##*/}"; fi
+    fi
+done
+hdiutil detach "$vol" 1>&2 || echo "WARN detach"
+exit 0
+"""
+
+
+class DmgResult:
+    def __init__(self):
+        self.copied, self.exists, self.packages, self.installed, self.linked = [], [], [], [], []
+        self.failed = []                # (what, why) for people
+        self.volume = ""
+        self.log = ""
+
+    @property
+    def ok(self):
+        return bool(self.copied or self.installed or self.linked) and not self.failed
+
+
+def install_dmg(conf, dmg, replace=False, packages=True, say=print):
+    """Copy the apps on a .dmg into the first app folder, with Darling's
+    hdiutil; install its .pkg files into Darling's macOS files and link the
+    apps they add into the app folder too. SAY gets each line of progress."""
+    r = DmgResult()
+    dmg = os.path.abspath(dmg)
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", os.path.basename(dmg)).strip("-").lower() or "dmg"
+    os.makedirs(LOG_DIR, exist_ok=True)
+    r.log = os.path.join(LOG_DIR, f"install-{stem}.log")
+    if not os.path.isfile(dmg):
+        r.failed.append((os.path.basename(dmg), "there's no such file"))
+        return r
+    problem = ready_container(conf)
+    if problem:
+        r.failed.append(("Darling", problem))
+        return r
+    home = os.path.realpath(os.path.expanduser("~"))
+    staged = None
+    if not os.path.realpath(dmg).startswith(home + os.sep):
+        # the container only sees your home folder
+        staged = os.path.join(LOG_DIR, os.path.basename(dmg))
+        say(f"Copying {os.path.basename(dmg)} into your home folder, where Darling can see it")
+        shutil.copyfile(dmg, staged)
+        dmg = staged
+    dest = expand(conf["folders"][0] if conf["folders"] else DEFAULTS["folders"][0])
+    os.makedirs(dest, exist_ok=True)
+    prefix = expand(conf["prefix"])
+    prefix_apps = os.path.join(prefix, "Applications")
+    before = set(os.listdir(prefix_apps)) if os.path.isdir(prefix_apps) else set()
+    argv = ["podman", "exec", "--user", f"{os.getuid()}:{os.getgid()}", "--env", f"DPREFIX={prefix}",
+            "--workdir", home, conf["container"], conf["darling"], "shell", "/bin/bash", "-c", DMG_SCRIPT,
+            "firox-dmg", darling_path(conf, prefix, dmg), darling_path(conf, prefix, dest),
+            "1" if replace else "0", "1" if packages else "0"]
+    say(f"Opening {os.path.basename(dmg)} with Darling…")
+    rc = 1
+    with open(r.log, "w") as log:
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')}  {shlex.join(argv[:-6] + ['SCRIPT'] + argv[-5:])}\n")
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace")
+            for line in proc.stdout:
+                log.write(line)
+                line = line.rstrip("\n")
+                kind, _, what = line.partition(" ")
+                if kind == "VOLUME":
+                    r.volume = what
+                    say(f"Opened the disk image ({what})")
+                elif kind == "COPIED":
+                    r.copied.append(what)
+                    say(f"Copied {what}")
+                elif kind == "EXISTS":
+                    r.exists.append(what)
+                    say(f"{what} is already in {dest.replace(home, '~', 1)}: left as it is")
+                elif kind == "PKG":
+                    r.packages.append(what)
+                    say(f"Installing {what}…" if packages else f"Found the installer {what} (not run)")
+                elif kind == "INSTALLED":
+                    r.installed.append(what)
+                    say(f"Installed {what}")
+                elif kind == "FAILATTACH":
+                    r.failed.append((os.path.basename(dmg), "Darling couldn't open the disk image (hdiutil attach)"))
+                elif kind == "FAILVOLUME":
+                    r.failed.append((os.path.basename(dmg), "the disk image opened, but no volume appeared"))
+                elif kind == "FAILCOPY":
+                    r.failed.append((what, "couldn't be copied"))
+                elif kind == "FAILPKG":
+                    r.failed.append((what, "Darling's installer failed"))
+                elif kind == "WARN":
+                    say("(Darling couldn't close the disk image; it closes when Darling stops)")
+                elif line.strip():
+                    say(line.strip())
+            rc = proc.wait()
+        except OSError as e:
+            log.write(f"{e}\n")
+            r.failed.append(("Darling", str(e)))
+    if rc not in (0, 10, 11) and not r.failed:
+        r.failed.append(("Darling", f"stopped with exit status {rc}"))
+    # apps a package installed into Darling's macOS files: link them where macOS Apps looks
+    if os.path.isdir(prefix_apps):
+        for name in sorted(set(os.listdir(prefix_apps)) - before):
+            src, link = os.path.join(prefix_apps, name), os.path.join(dest, name)
+            if name.endswith(".app") and not os.path.lexists(link):
+                os.symlink(src, link)
+                r.linked.append(name)
+                say(f"{name} (installed into Darling's macOS files) is now in macOS Apps too")
+    if staged:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+    return r
+
+
+def dmg_summary(r, dest_name="Applications"):
+    """(title, body) for people."""
+    added = r.copied + r.linked
+    if r.ok:
+        title = f"Added {', '.join(a[:-4] if a.endswith('.app') else a for a in added)}" if added else \
+            f"Installed {', '.join(r.installed)}"
+        body = "Open it in macOS Apps." if added else \
+            "It was installed into Darling's macOS files, but no app was added to the Applications folder."
+    elif r.failed:
+        title = "Couldn't install everything" if added else "Couldn't install it"
+        body = "; ".join(f"{what}: {why}" for what, why in r.failed)
+    elif r.exists:
+        title = "Already installed"
+        body = f"{', '.join(r.exists)} is already in {dest_name}. Install again to replace it."
+    elif r.packages:
+        title = "Only an installer package"
+        body = f"The disk image has {', '.join(r.packages)}, which wasn't run."
+    else:
+        title = "Nothing to install"
+        body = "The disk image has no app (.app) or installer package (.pkg) at the top."
+    return title, body
 
 
 # ----------------------------------------------------- Start menu entries --
@@ -338,11 +519,12 @@ def remove_from_menu(app):
 
 # --------------------------------------------------------------- the window --
 
-def gui():
+def gui(dmgs=None):
     import gi
     gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
     gi.require_version("GdkPixbuf", "2.0")
-    from gi.repository import GdkPixbuf, Gio, GLib, Gtk
+    from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
     def pixbuf_for(app, size=64):
         png = icns_png(app.icns) if app.icns else None
@@ -362,6 +544,91 @@ def gui():
             except GLib.Error:
                 continue
         return None
+
+    class Installer(Gtk.Window):
+        """Installing one .dmg: progress, what Darling says, and the result."""
+
+        def __init__(self, application, dmg, parent=None, replace=False):
+            super().__init__(application=application, title=f"Installing {os.path.basename(dmg)}")
+            self.dmg, self.parent_window = dmg, parent
+            self.set_default_size(520, -1)
+            self.set_icon_name("system-software-install")
+            if parent:
+                self.set_transient_for(parent)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, border_width=16)
+            self.add(box)
+            self.heading = Gtk.Label(xalign=0, wrap=True)
+            self.heading.set_markup(f"<b>Installing {GLib.markup_escape_text(os.path.basename(dmg))}</b>")
+            box.pack_start(self.heading, False, False, 0)
+            self.bar = Gtk.ProgressBar()
+            box.pack_start(self.bar, False, False, 0)
+            self.line = Gtk.Label(xalign=0, wrap=True, label="Starting Darling…")
+            self.line.get_style_context().add_class("dim-label")
+            box.pack_start(self.line, False, False, 0)
+            self.details = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                        wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=6, top_margin=4)
+            buf = self.details.get_buffer()
+            self.end = buf.create_mark("end", buf.get_end_iter(), False)
+            scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            scroller.set_size_request(-1, 140)
+            scroller.add(self.details)
+            exp = Gtk.Expander(label="Show details")
+            exp.add(scroller)
+            box.pack_start(exp, True, True, 0)
+            self.buttons = Gtk.Box(spacing=6, halign=Gtk.Align.END)
+            box.pack_start(self.buttons, False, False, 0)
+            self.close_button = Gtk.Button(label="Close", sensitive=False)
+            self.close_button.connect("clicked", lambda *_: self.destroy())
+            self.buttons.pack_end(self.close_button, False, False, 0)
+            self.connect("delete-event", lambda *_: not self.close_button.get_sensitive())
+            self.show_all()
+            self.start(replace)
+
+        def start(self, replace):
+            self.pulse = GLib.timeout_add(120, lambda: self.bar.pulse() or True)
+            conf = load_conf()
+
+            def say(text):
+                GLib.idle_add(self.progress, text)
+
+            def work():
+                try:
+                    r = install_dmg(conf, self.dmg, replace=replace, say=say)
+                except Exception as e:      # (a bug shouldn't leave the window spinning)
+                    r = DmgResult()
+                    r.failed.append(("firox-darling", str(e)))
+                GLib.idle_add(self.done, r)
+            threading.Thread(target=work, daemon=True).start()
+
+        def progress(self, text):
+            self.line.set_text(text)
+            buf = self.details.get_buffer()
+            buf.insert(buf.get_end_iter(), text + "\n")
+            GLib.idle_add(lambda: self.details.scroll_to_mark(self.end, 0, False, 0, 1) and False)
+            return False
+
+        def done(self, r):
+            GLib.source_remove(self.pulse)
+            self.bar.set_fraction(1.0 if r.ok else 0.0)
+            title, body = dmg_summary(r)
+            self.heading.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            self.line.set_text(body + (f"\nDetails: {r.log}" if r.failed else ""))
+            self.close_button.set_sensitive(True)
+            if r.exists:
+                again = Gtk.Button(label="Replace")
+                again.connect("clicked", lambda *_: (Installer(self.get_application(), self.dmg,
+                                                               self.parent_window, replace=True),
+                                                     self.destroy()))
+                self.buttons.pack_end(again, False, False, 0)
+            if (r.copied or r.linked) and not self.parent_window:
+                show = Gtk.Button(label="Open macOS Apps")
+                show.connect("clicked", lambda *_: (subprocess.Popen(["firox-darling"], start_new_session=True),
+                                                    self.destroy()))
+                self.buttons.pack_end(show, False, False, 0)
+            self.buttons.show_all()
+            if self.parent_window:
+                self.parent_window.reload()
+            return False
 
     class Window(Gtk.ApplicationWindow):
         def __init__(self, application):
@@ -388,7 +655,9 @@ def gui():
             title = Gtk.Label(xalign=0)
             title.set_markup("<span size='x-large' weight='bold'>macOS Apps</span>")
             top.pack_start(title, True, True, 0)
-            for label, tip, fn in (("Open the folder", "Put macOS apps (.app folders) here", self.open_folder),
+            for label, tip, fn in (("Install a .dmg…", "Copy the apps on a macOS disk image into Applications",
+                                    self.choose_dmg),
+                                   ("Open the folder", "Put macOS apps (.app folders) here", self.open_folder),
                                    ("Settings…", "Darling's container, macOS files and rendering", self.settings)):
                 b = Gtk.Button(label=label, tooltip_text=tip)
                 b.connect("clicked", lambda *_, f=fn: f())
@@ -420,7 +689,33 @@ def gui():
             self.status = Gtk.Label(xalign=0)
             self.status.get_style_context().add_class("dim-label")
             body.pack_start(self.status, False, False, 0)
+            # drop .dmg files on the window to install them
+            self.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
+            self.drag_dest_add_uri_targets()
+            self.connect("drag-data-received", self.on_drop)
             self.reload()
+
+        def choose_dmg(self):
+            d = Gtk.FileChooserNative(title="Install a macOS disk image", transient_for=self,
+                                      action=Gtk.FileChooserAction.OPEN, accept_label="_Install")
+            f = Gtk.FileFilter()
+            f.set_name("macOS disk images (.dmg)")
+            f.add_pattern("*.dmg")
+            f.add_pattern("*.DMG")
+            f.add_mime_type("application/x-apple-diskimage")
+            d.add_filter(f)
+            downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+            if downloads and os.path.isdir(downloads):
+                d.set_current_folder(downloads)
+            if d.run() == Gtk.ResponseType.ACCEPT:
+                Installer(self.get_application(), d.get_filename(), self)
+            d.destroy()
+
+        def on_drop(self, _w, _ctx, _x, _y, data, _info, _time):
+            for uri in data.get_uris() or []:
+                path = Gio.File.new_for_uri(uri).get_path()
+                if path and path.lower().endswith(".dmg"):
+                    Installer(self.get_application(), path, self)
 
         # -- contents
         def reload(self):
@@ -626,6 +921,11 @@ def gui():
             d.destroy()
             self.reload()
 
+    if dmgs:
+        # (a .dmg opened from the file manager: just the installer, its own app)
+        application = Gtk.Application(application_id=None, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        application.connect("activate", lambda a: [Installer(a, d) for d in dmgs])
+        return application.run([sys.argv[0]])
     application = Gtk.Application(application_id="org.firox.MacApps", flags=Gio.ApplicationFlags.FLAGS_NONE)
     application.connect("activate", lambda a: (a.get_active_window() or Window(a)).show_all() or
                         a.get_active_window().present())
@@ -645,6 +945,19 @@ def main(argv):
             notify("Couldn't open that macOS app", f"{argv[2]} isn't a .app folder in {', '.join(conf['folders'])}.")
             return 2
         return run(conf, app)
+    if cmd == "install" and len(argv) >= 3:
+        opts = [a for a in argv[2:] if a.startswith("--")]
+        files = [a for a in argv[2:] if not a.startswith("--")]
+        if "--gui" in opts or not sys.stdout.isatty():
+            return gui(dmgs=files)
+        worst = 0
+        for f in files:
+            r = install_dmg(conf, f, replace="--replace" in opts, packages="--no-packages" not in opts,
+                            say=lambda t: print(f"  {t}"))
+            title, body = dmg_summary(r)
+            print(f"{title}. {body}" + (f"\n  Details: {r.log}" if r.failed else ""))
+            worst = max(worst, 0 if r.ok else 1)
+        return worst
     if cmd == "list":
         for app in find_apps(conf):
             print(f"{app.name}\t{app.path}\n    {shlex.join(command(conf, app))}")

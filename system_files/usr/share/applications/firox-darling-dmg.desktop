@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install with Darling
+Comment=Copy the apps on a macOS disk image into Applications (macOS Apps)
+Exec=firox-darling install --gui %F
+Icon=system-software-install
+MimeType=application/x-apple-diskimage;
+NoDisplay=true
