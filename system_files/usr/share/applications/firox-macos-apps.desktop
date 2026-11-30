@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=macOS Apps (Darling)
+Comment=Open the macOS apps in your Applications folder with Darling (experimental)
+Exec=firox-darling
+Icon=system-run
+Categories=X-Firox-macOS;
+Keywords=mac;macOS;darling;app;iTerm;
+StartupNotify=true
