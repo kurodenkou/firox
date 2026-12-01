@@ -27,8 +27,12 @@ another, such as a Distrobox with your own Darling build. An app inside its
 prefix runs by its macOS path (/Applications/iTerm.app); any other app by the
 path Darling sees Linux files at (/Volumes/SystemRoot/home/you/...).
 
-Settings: ~/.config/firox/darling.json (each app can have its own prefix,
-software rendering and arguments).
+Settings: ~/.config/firox/darling.json. Each app can have its own prefix,
+software rendering, arguments and runtime folder: a folder on this computer
+(not a macOS path) whose libraries and frameworks the app uses first, passed
+to it as DYLD_LIBRARY_PATH and DYLD_FRAMEWORK_PATH. Set them in the app's
+Settings (right-click it in the window), or in the file, e.g.
+"apps": {"iTerm.app": {"prefix": "~/.darling-iterm2", "runtime": "~/darling-runtime"}}
 """
 
 import hashlib
@@ -1188,24 +1192,58 @@ def gui(dmgs=None):
                 gl.append_text(text)
             gl.set_active(0 if not isinstance(own.get("software_gl"), bool) else 1 if own["software_gl"] else 2)
             args = Gtk.Entry(text=own.get("args", ""))
+            runtime = Gtk.Entry(text=own.get("runtime", ""), placeholder_text="None")
+            pick = Gtk.Button(label="Choose…", tooltip_text="Choose the runtime folder")
+            runtime_box = Gtk.Box(spacing=6)
+            runtime_box.pack_start(runtime, True, True, 0)
+            runtime_box.pack_start(pick, False, False, 0)
+
+            def choose_runtime(*_):
+                f = Gtk.FileChooserNative(title="Runtime folder", transient_for=d,
+                                          action=Gtk.FileChooserAction.SELECT_FOLDER, accept_label="_Choose")
+                current = expand(runtime.get_text().strip())
+                if current and os.path.isdir(current):
+                    f.set_current_folder(current)
+                if f.run() == Gtk.ResponseType.ACCEPT:
+                    home = os.path.expanduser("~")
+                    path = f.get_filename()
+                    runtime.set_text("~" + path[len(home):] if path.startswith(home + os.sep) else path)
+                f.destroy()
+            pick.connect("clicked", choose_runtime)
             self.row(grid, 0, "macOS files", prefix, "A prefix of its own, such as ~/.darling-iterm2 "
                      "(empty: the one in Settings).")
             self.row(grid, 2, "Software rendering", gl)
             self.row(grid, 3, "Arguments", args, "Added after the program, as in a terminal.")
+            self.row(grid, 5, "Runtime folder", runtime_box,
+                     "A folder on this computer with libraries and frameworks this app should use first, "
+                     "such as ~/darling-runtime (DYLD_LIBRARY_PATH and DYLD_FRAMEWORK_PATH). Empty: none.")
+            problem = Gtk.Label(xalign=0, wrap=True, max_width_chars=60)
+            problem.get_style_context().add_class("error")
+            grid.attach(problem, 1, 7, 1, 1)
             cmd = Gtk.Label(xalign=0, wrap=True, selectable=True, max_width_chars=70)
             cmd.get_style_context().add_class("dim-label")
             cmd.set_markup(f"<small><tt>{GLib.markup_escape_text(shlex.join(command(c, app)))}</tt></small>")
-            grid.attach(cmd, 0, 5, 2, 1)
+            grid.attach(cmd, 0, 8, 2, 1)
             d.show_all()
-            if d.run() == Gtk.ResponseType.OK:
+            while True:
+                response = d.run()
+                folder = runtime.get_text().strip()
+                if response != Gtk.ResponseType.OK or not folder or os.path.isdir(expand(folder)):
+                    break
+                # (a missing folder would stop the app from opening: say so now)
+                problem.set_markup(f"<b>There's no folder {GLib.markup_escape_text(folder)}.</b> Choose one that "
+                                   "exists, or leave it empty.")
+            if response == Gtk.ResponseType.OK:
                 own = {key: value for key, value in own.items()
-                       if key not in {"prefix", "software_gl", "args"}}
+                       if key not in {"prefix", "software_gl", "args", "runtime"}}
                 if prefix.get_text().strip():
                     own["prefix"] = prefix.get_text().strip()
                 if gl.get_active() > 0:
                     own["software_gl"] = gl.get_active() == 1
                 if args.get_text().strip():
                     own["args"] = args.get_text().strip()
+                if runtime.get_text().strip():
+                    own["runtime"] = runtime.get_text().strip()
                 if own:
                     c["apps"][app.key] = own
                 else:
