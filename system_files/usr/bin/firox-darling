@@ -197,7 +197,8 @@ def app_settings(conf, app):
     own = conf["apps"].get(app.key) or {}
     return {"prefix": own.get("prefix") or conf["prefix"],
             "software_gl": own["software_gl"] if isinstance(own.get("software_gl"), bool) else conf["software_gl"],
-            "args": own.get("args") or ""}
+            "args": own.get("args") or "",
+            "runtime": expand(own.get("runtime") or "")}
 
 
 def darling_path(conf, prefix, host_path):
@@ -219,6 +220,10 @@ def command(conf, app):
              conf["container"], conf["darling"], "shell", "/usr/bin/env"]
     if s["software_gl"]:
         argv.append("LIBGL_ALWAYS_SOFTWARE=1")
+    if s["runtime"]:
+        # Runtime overrides belong to the guest process, not Darling's host tools.
+        runtime = darling_path(conf, prefix, s["runtime"])
+        argv += [f"DYLD_LIBRARY_PATH={runtime}", f"DYLD_FRAMEWORK_PATH={runtime}"]
     argv.append(darling_path(conf, prefix, app.program))
     try:
         argv += shlex.split(s["args"])
@@ -310,6 +315,10 @@ def clear_stale(conf, prefix):
 
 def run(conf, app, quiet=False):
     """Open APP and wait for it; say so (a notification) if it couldn't start or failed."""
+    settings = app_settings(conf, app)
+    if settings["runtime"] and not os.path.isdir(settings["runtime"]):
+        notify(f"Couldn't open {app.name}", f"Darling runtime directory is missing: {settings['runtime']}")
+        return 1
     problem = ready_container(conf)
     if problem:
         notify(f"Couldn't open {app.name}", problem)
@@ -1189,7 +1198,8 @@ def gui(dmgs=None):
             grid.attach(cmd, 0, 5, 2, 1)
             d.show_all()
             if d.run() == Gtk.ResponseType.OK:
-                own = {}
+                own = {key: value for key, value in own.items()
+                       if key not in {"prefix", "software_gl", "args"}}
                 if prefix.get_text().strip():
                     own["prefix"] = prefix.get_text().strip()
                 if gl.get_active() > 0:
