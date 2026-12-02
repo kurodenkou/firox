@@ -405,8 +405,10 @@ darling ACTION="shell":
         else
             step "Updating the source..."
             # Firox's changes to Darling's submodules are patches: take them
-            # out while the submodules move, and put them back afterwards
-            logged as_you bash -c 'cd "$1" && tools/firox-patches unapply' sh "${src}"
+            # out while the submodules move, and put them back afterwards.
+            # (It refuses while a submodule isn't checked out yet, as after
+            # an interrupted first run; apply below sorts that out.)
+            logged as_you bash -c 'cd "$1" && tools/firox-patches unapply' sh "${src}" || true
             as_you git -C "${src}" fetch origin "${REF}"
             as_you git -C "${src}" checkout -q --detach FETCH_HEAD
         fi
@@ -426,7 +428,7 @@ darling ACTION="shell":
         logged as_you cmake -S "${src}" -B "${build}" \
             -DMLDR_ARM64=ON -DTARGET_arm64=ON \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-        step "Building Darling. This takes hours; the details go to ${LOG}"
+        step "Building Darling. This takes hours; to watch it: tail -f ${LOG}"
         logged as_you cmake --build "${build}" -j "$(nproc)"
         step "Installing Darling in its container..."
         as_you darling shutdown >/dev/null 2>&1 || true
