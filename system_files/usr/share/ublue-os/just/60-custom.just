@@ -307,8 +307,12 @@ remove-nvidia:
 # (Not Distrobox: on image-based systems it mounts /sysroot with options
 # that newer podman refuses.)
 #   ujust darling install   download Darling and set it up (about 900 MB)
+#   ujust darling build     build Firox's Darling from source instead, with
+#                           ARM64 support: runs Apple Silicon (ARM64-only)
+#                           apps through a JIT. Hours, and about 40 GB
 #   ujust darling           open a macOS shell (the same as the Start menu)
-#   ujust darling update    reinstall Darling (after a Firox update moves it on)
+#   ujust darling update    reinstall Darling (after a Firox update moves it
+#                           on); a source build is updated and rebuilt
 #   ujust darling remove    take it out again (~/.darling is kept)
 #   ujust darling status    whether it's installed
 [group('Firox Linux')]
@@ -326,6 +330,13 @@ darling ACTION="shell":
     URL="https://github.com/darlinghq/darling/releases/download/${VERSION}/${ZIP}"
     APPS="${HOME}/.local/share/applications"
     ENTRY="${APPS}/firox-darling.desktop"
+    # ujust darling build: Firox's Darling (upstream plus the ARM64 JIT),
+    # built in a Fedora container like the host, from REPO at REF
+    SOURCE_LABEL=org.firox.darling.source
+    REPO=https://github.com/kurodenkou/firox-darling-clean.git
+    REF=main
+    WORK="${HOME}/.local/share/firox-darling"     # its source and build folders
+    LOG="${HOME}/.cache/firox-darling-build.log"
 
     exists() { podman container exists "${BOX}" 2>/dev/null; }
     ours() { [ "$(podman container inspect -f "{{{{ index .Config.Labels \"${LABEL}\" }}" "${BOX}" 2>/dev/null)" = 1 ]; }
@@ -333,6 +344,95 @@ darling ACTION="shell":
     # The container stops when you log off or restart; it starts again as needed
     up() { podman start "${BOX}" >/dev/null; }
     as_root() { up; podman exec --user root "${BOX}" "$@"; }
+    as_you() { up; podman exec --user "$(id -u):$(id -g)" --workdir "${HOME}" "${BOX}" "$@"; }
+    from_source() { [ "$(podman container inspect -f "{{{{ index .Config.Labels \"${SOURCE_LABEL}\" }}" "${BOX}" 2>/dev/null)" = 1 ]; }
+
+    # The container: you, with your home folder, inside. Darling builds its
+    # macOS files in ~/.darling with its own namespaces and overlay mount,
+    # which needs --privileged (still only your rights: rootless). SELinux
+    # labels are left alone rather than relabelling your home.
+    create_box() {   # IMAGE [extra podman create options]
+        local image=$1; shift
+        if exists; then
+            # Not one this made (an earlier attempt with Distrobox, say), or
+            # the other kind of Darling
+            read -rp "There's already a container called \"${BOX}\". Replace it? [y/N] " answer
+            [[ "${answer}" =~ ^[Yy] ]] || exit 0
+            podman exec --user "$(id -u)" "${BOX}" darling shutdown >/dev/null 2>&1 || true
+            podman rm --force "${BOX}" >/dev/null
+        fi
+        mkdir -p "${HOME}/.cache"
+        podman create --name "${BOX}" --hostname "${BOX}" --label "${LABEL}=1" "$@" \
+            --userns keep-id --privileged --security-opt label=disable \
+            --volume "${HOME}:${HOME}" --env "HOME=${HOME}" --workdir "${HOME}" \
+            --volume /tmp/.X11-unix:/tmp/.X11-unix --env "DISPLAY=${DISPLAY:-:0}" \
+            "${image}" sleep infinity >/dev/null
+    }
+
+    add_entry() {
+        mkdir -p "${APPS}"
+        {
+            echo "[Desktop Entry]"
+            echo "Type=Application"
+            echo "Name=macOS Terminal (Darling)"
+            echo "Comment=Run macOS command-line programs (experimental)"
+            echo "Exec=firox-terminal -T \"macOS Terminal\" -x ujust darling"
+            echo "Icon=utilities-terminal"
+            echo "Categories=System;TerminalEmulator;"
+            echo "Keywords=mac;macOS;darwin;darling;"
+        } > "${ENTRY}"
+    }
+
+    # Get (or update) the source, build it and install it in the container.
+    # Each step picks up where it stopped, so running it again after a
+    # failure or an interruption carries on.
+    build_source() {
+        local src="${WORK}/src" build="${WORK}/build"
+        set -E    # so the trap below also sees failures inside as_you, logged...
+        mkdir -p "${WORK}" "${HOME}/.cache"
+        : > "${LOG}"
+        step() { echo "==> $1"; echo "==> $1" >> "${LOG}"; }
+        logged() { "$@" >> "${LOG}" 2>&1; }
+        # (the trap can fire inside logged, so it writes to the terminal, kept as fd 3)
+        exec 3>&1
+        trap '{ echo; tail -n 15 "${LOG}"; echo; echo "The build stopped: the end of ${LOG} (above) says why."; echo "Run ujust darling build again to carry on from there."; } >&3' ERR
+
+        step "Installing git in the container..."
+        logged as_root dnf install -y git
+        if [ ! -d "${src}/.git" ]; then
+            step "Getting Firox's Darling (${REF})..."
+            as_you git clone --branch "${REF}" "${REPO}" "${src}"
+        else
+            step "Updating the source..."
+            # Firox's changes to Darling's submodules are patches: take them
+            # out while the submodules move, and put them back afterwards
+            logged as_you bash -c 'cd "$1" && tools/firox-patches unapply' sh "${src}"
+            as_you git -C "${src}" fetch origin "${REF}"
+            as_you git -C "${src}" checkout -q --detach FETCH_HEAD
+        fi
+        step "Getting Darling's submodules (several GB the first time)..."
+        as_you git -C "${src}" submodule update --init --recursive --jobs 8
+        step "Applying Firox's changes..."
+        logged as_you bash -c 'cd "$1" && tools/firox-patches apply' sh "${src}"
+
+        step "Installing what the build needs (dnf)..."
+        logged as_root bash "${src}/install-prereqs.sh"
+        if ! as_root test -f /usr/local/lib64/libdynarmic.a; then
+            step "Building Dynarmic (the ARM64 JIT)..."
+            logged as_root bash "${src}/build-dynarmic.sh"
+        fi
+
+        step "Configuring Darling..."
+        logged as_you cmake -S "${src}" -B "${build}" \
+            -DMLDR_ARM64=ON -DTARGET_arm64=ON \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+        step "Building Darling. This takes hours; the details go to ${LOG}"
+        logged as_you cmake --build "${build}" -j "$(nproc)"
+        step "Installing Darling in its container..."
+        as_you darling shutdown >/dev/null 2>&1 || true
+        logged as_root cmake --install "${build}"
+        trap - ERR
+    }
 
     install_debs() {
         local dir
@@ -357,7 +457,11 @@ darling ACTION="shell":
                 echo "Darling needs a 64-bit Intel or AMD processor (this one is $(uname -m))."
                 exit 1
             fi
-            if ours; then
+            if ours && from_source; then
+                echo "Darling is already installed (built from source). To update it: ujust darling update"
+                echo "To use the prebuilt Darling instead: ujust darling remove, then ujust darling install"
+                exit 0
+            elif ours; then
                 echo "Darling is already installed. To reinstall it: ujust darling update"
                 exit 0
             fi
@@ -365,39 +469,44 @@ darling ACTION="shell":
             echo "and most apps with windows don't run yet. It needs about 900 MB."
             read -rp "Install it? [y/N] " answer
             [[ "${answer}" =~ ^[Yy] ]] || exit 0
-            if exists; then
-                # Not one this made (an earlier attempt with Distrobox, say)
-                read -rp "There's already a container called \"${BOX}\". Replace it? [y/N] " answer
-                [[ "${answer}" =~ ^[Yy] ]] || exit 0
-                podman rm --force "${BOX}" >/dev/null
-            fi
-            mkdir -p "${HOME}/.cache"
             echo "Getting Ubuntu 24.04 for the container..."
-            # You, with your home folder, inside: Darling builds its macOS
-            # files in ~/.darling with its own namespaces and overlay mount,
-            # which needs --privileged (still only your rights: rootless).
-            # SELinux labels are left alone rather than relabelling your home.
-            podman create --name "${BOX}" --hostname "${BOX}" --label "${LABEL}=1" \
-                --userns keep-id --privileged --security-opt label=disable \
-                --volume "${HOME}:${HOME}" --env "HOME=${HOME}" --workdir "${HOME}" \
-                --volume /tmp/.X11-unix:/tmp/.X11-unix --env "DISPLAY=${DISPLAY:-:0}" \
-                "${IMAGE}" sleep infinity >/dev/null
+            create_box "${IMAGE}"
             install_debs
-            mkdir -p "${APPS}"
-            {
-                echo "[Desktop Entry]"
-                echo "Type=Application"
-                echo "Name=macOS Terminal (Darling)"
-                echo "Comment=Run macOS command-line programs (experimental)"
-                echo "Exec=firox-terminal -T \"macOS Terminal\" -x ujust darling"
-                echo "Icon=utilities-terminal"
-                echo "Categories=System;TerminalEmulator;"
-                echo "Keywords=mac;macOS;darwin;darling;"
-            } > "${ENTRY}"
+            add_entry
             echo
             echo "Darling is ready. Open Start -> macOS Terminal (Darling), or run: ujust darling"
             echo "The first start sets up your macOS files in ~/.darling, which takes a minute."
             echo "macOS apps with windows: put them in ~/Applications and open Start -> macOS Apps (Darling)."
+            ;;
+        build)
+            command -v podman >/dev/null || { echo "podman is missing, and Darling is set up with it."; exit 1; }
+            if [ "$(uname -m)" != x86_64 ]; then
+                echo "Darling needs a 64-bit Intel or AMD processor (this one is $(uname -m))."
+                exit 1
+            fi
+            if ! { ours && from_source; }; then
+                echo "This builds Firox's Darling from source: upstream Darling plus ARM64 support,"
+                echo "which runs Apple Silicon (ARM64-only) macOS apps through a JIT. It's experimental."
+                echo "It takes hours (most of it compiling), and about 40 GB in your home folder"
+                echo "(${WORK}). It replaces a Darling from ujust darling install."
+                free=$(df --output=avail -BG "${HOME}" | tail -n1 | tr -dc 0-9)
+                if [ "${free:-0}" -lt 40 ]; then
+                    echo "Your home folder has ${free:-0} GB free: the build would run out of space."
+                    exit 1
+                fi
+                read -rp "Build it? [y/N] " answer
+                [[ "${answer}" =~ ^[Yy] ]] || exit 0
+                # Fedora, the same version as Firox (clang and LLVM come from it)
+                fedora=$(. /etc/os-release && echo "${VERSION_ID:-latest}")
+                echo "Getting Fedora ${fedora} for the container..."
+                create_box "registry.fedoraproject.org/fedora:${fedora}" --label "${SOURCE_LABEL}=1"
+            fi
+            build_source
+            add_entry
+            echo
+            echo "Darling is ready, with ARM64 support. Open Start -> macOS Terminal (Darling), or run: ujust darling"
+            echo "macOS apps with windows, Intel or ARM64: put them in ~/Applications and open Start -> macOS Apps (Darling)."
+            echo "To update it later: ujust darling update"
             ;;
         shell)
             need_box
@@ -406,6 +515,11 @@ darling ACTION="shell":
             ;;
         update)
             need_box
+            if from_source; then
+                build_source
+                echo "Darling is updated and rebuilt."
+                exit 0
+            fi
             podman exec --user "$(id -u)" "${BOX}" darling shutdown >/dev/null 2>&1 || true
             install_debs
             echo "Darling ${VERSION#v} is installed."
@@ -421,16 +535,22 @@ darling ACTION="shell":
                 echo "To delete them too (some belong to the container's users, hence podman unshare):"
                 echo "    podman unshare rm -rf ~/.darling"
             fi
+            if [ -d "${WORK}" ]; then
+                echo "Its source and build (ujust darling build) are still in ${WORK}. To delete them:"
+                echo "    podman unshare rm -rf ${WORK}"
+            fi
             ;;
         status)
-            if ours; then
+            if ours && from_source; then
+                echo "Darling: built from source with ARM64 support (container \"${BOX}\", ${WORK}); macOS files: ~/.darling"
+            elif ours; then
                 echo "Darling: installed (container \"${BOX}\", release ${VERSION#v}); macOS files: ~/.darling"
             else
                 echo "Darling: not installed (ujust darling install)"
             fi
             ;;
         *)
-            echo "Usage: ujust darling [install|shell|update|remove|status]"
+            echo "Usage: ujust darling [install|build|shell|update|remove|status]"
             exit 2
             ;;
     esac
