@@ -205,10 +205,24 @@ def app_settings(conf, app):
             "runtime": expand(own.get("runtime") or "")}
 
 
+def container_path(host_path):
+    """HOST_PATH, resolved, as the container sees it. The container has your home
+    folder at ~ (ujust darling mounts $HOME there), which on Firox is /home/you, a
+    symlink to /var/home/you: resolving it gives a path the container doesn't have."""
+    real = os.path.realpath(host_path)
+    home = os.path.expanduser("~").rstrip("/") or "/"
+    real_home = os.path.realpath(home)
+    if real == real_home:
+        return home
+    if real.startswith(real_home + os.sep):
+        return home + real[len(real_home):]
+    return real
+
+
 def darling_path(conf, prefix, host_path):
     """Where Darling sees HOST_PATH: by its macOS path inside the prefix, else through Linux's root."""
-    real = os.path.realpath(host_path)
-    root = os.path.realpath(prefix)
+    real = container_path(host_path)
+    root = container_path(prefix)
     if real.startswith(root + os.sep):
         return real[len(root):]
     return conf["linux_root"].rstrip("/") + real
@@ -618,10 +632,10 @@ def install_dmg(conf, dmg, replace=False, packages=True, say=print):
     before = set(os.listdir(prefix_apps)) if os.path.isdir(prefix_apps) else set()
     stage = tempfile.mkdtemp(prefix="stage-", dir=LOG_DIR)      # (in your home: the container sees it)
     argv = ["podman", "exec", "--user", f"{os.getuid()}:{os.getgid()}", "--env", f"DPREFIX={prefix}",
-            "--workdir", home, conf["container"], conf["darling"], "shell", "/bin/bash", "-c", DMG_SCRIPT,
+            "--workdir", container_path(home), conf["container"], conf["darling"], "shell", "/bin/bash", "-c", DMG_SCRIPT,
             "firox-dmg", darling_path(conf, prefix, dmg), darling_path(conf, prefix, dest),
             "1" if replace else "0", "1" if packages else "0", darling_path(conf, prefix, stage),
-            conf["linux_root"].rstrip("/") + os.path.realpath(prefix)]
+            conf["linux_root"].rstrip("/") + container_path(prefix)]
     if clear_stale(conf, prefix):
         say("Cleared what an earlier Darling, stopped with its container, left behind")
     say(f"Opening {os.path.basename(dmg)} with Darling…")
