@@ -547,6 +547,13 @@ def release_usb_storage():
         pass
 
 
+def apply_autoplay(allowed):
+    # Read by firox-autoplay from managed.json; stop the running ones now
+    if not allowed:
+        run("pkill", "-f", "firox-autoplay daemon", check=False)
+    return "allowed" if allowed else "off (devices are no longer opened or mounted when plugged in)"
+
+
 def apply_bluetooth(on):
     if not unit_exists("bluetooth.service"):
         raise PolicyError("no Bluetooth service on this computer")
@@ -1162,6 +1169,11 @@ POLICIES = [
            "Whether USB drives (memory sticks, external disks) can be used. Blocked takes effect from the "
            "next drive plugged in; keyboards, mice and other USB devices aren't affected.",
            "bool", apply_usb_storage, on_label="Allowed", off_label="Blocked", release=release_usb_storage),
+    Policy("devices.autoplay", "Devices", "AutoPlay",
+           "Whether plugging in a drive, phone, camera or music player mounts it and offers to open it, "
+           "import its photos or play its music. Off: nothing happens until someone opens it in Firox "
+           "Explorer. Allowed again takes effect at the next login.",
+           "bool", apply_autoplay, on_label="Allowed", off_label="Off"),
     Policy("devices.bluetooth", "Devices", "Bluetooth",
            "Turn Bluetooth on or off (headphones, mice, phones).", "bool", apply_bluetooth),
     Policy("desktop.theme", "Desktop", "Look",

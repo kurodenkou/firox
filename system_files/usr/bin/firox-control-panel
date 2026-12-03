@@ -75,6 +75,8 @@ APPLETS = [
      "Join your organization with its enrollment file, or see what it manages", ["firox-policy", "join"]),
     ("printer", "Printers and Faxes", "Add a printer, print a test page, scan a document", ["firox-printers"]),
     ("drive-harddisk", "Disk Management", "Drives, partitions and USB sticks", ["gnome-disks"]),
+    ("media-removable", "AutoPlay", "What happens when you plug in a drive, phone, camera or music player",
+     ["firox-autoplay"]),
     ("bleachbit", "Disk Cleanup", "Free up space: caches, old logs, the Recycle Bin", ["firox-cleanmgr"]),
     ("gnome-device-manager", "Device Manager", "Devices, their drivers, and any without one", ["firox-devmgmt"]),
     ("clamav", "Virus Scan", "Check your files for viruses (ClamAV)", ["firox-virusscan"]),

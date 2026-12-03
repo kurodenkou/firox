@@ -1,0 +1,672 @@
+#!/usr/bin/python3
+"""
+firox-autoplay: AutoPlay. What happens when you plug in a USB drive, a
+memory card, a music player, a phone or a camera.
+
+    firox-autoplay                  the settings (Settings > AutoPlay)
+    firox-autoplay daemon           watch for devices (started at login)
+    firox-autoplay import LOCATION [--device NAME]
+                                    copy new photos and videos from a camera,
+                                    phone or memory card (a folder, or a URI
+                                    such as gphoto2://..., mtp://..., afc://...)
+                                    into Pictures, in a folder named for today
+    firox-autoplay check LOCATION   what AutoPlay makes of LOCATION
+    firox-autoplay status           the settings, KEY=value
+
+When something is plugged in, the daemon mounts it (asking for the password
+of an encrypted drive) and then, depending on what's on it and on the
+settings in ~/.config/firox/autoplay.conf:
+
+    DRIVES  USB drives and memory cards          ask | open | nothing
+    PHOTOS  cameras, phones, cards with photos   ask | import | open | nothing
+    MUSIC   music players                        ask | play | open | nothing
+
+"ask" is a notification with buttons for what suits the device: Open folder,
+Import photos and videos, Play music. ENABLED=0 turns AutoPlay off: nothing is
+mounted or shown. A policy (devices.autoplay, see firox-policy) can turn it
+off for everyone.
+
+Left alone: drives already plugged in when you log in, drives you mount from
+Firox Explorer yourself, internal disks, and the Backup and Restore drive (it
+has a "Firox Backups" folder; firox-backup handles that one).
+
+Import remembers what it copied from each device
+(~/.local/state/firox/autoplay-imported.json), so plugging the same camera in
+again copies only the new photos and videos. Nothing is deleted from the
+device.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/lib/firox/python")
+try:
+    import firox_paths
+    CONFIG_HOME, STATE_HOME, HOME = firox_paths.CONFIG, firox_paths.STATE, firox_paths.HOME
+except ImportError:                      # (running from a checkout)
+    HOME = os.path.expanduser("~")
+    CONFIG_HOME, STATE_HOME = os.path.join(HOME, ".config"), os.path.join(HOME, ".local", "state")
+
+import gi  # noqa: E402
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+CONF = os.path.join(CONFIG_HOME, "firox", "autoplay.conf")
+STATE = os.path.join(STATE_HOME, "firox")
+IMPORTED = os.path.join(STATE, "autoplay-imported.json")
+LOG = os.path.join(STATE, "autoplay.log")
+MANAGED_JSON = "/var/lib/firox/policy/managed.json"
+BACKUP_FOLDER = "Firox Backups"          # firox-backup's folder on its drive
+GRACE = 15                               # seconds after login: devices showing up are already plugged in
+REMEMBER = 50000                         # imported files remembered per device
+MIN_SONGS = 3                            # songs that make something a music player
+
+DEFAULTS = {"ENABLED": "1", "DRIVES": "ask", "PHOTOS": "ask", "MUSIC": "ask"}
+CHOICES = {
+    "DRIVES": [("ask", "Ask me what to do"), ("open", "Open the folder"), ("nothing", "Do nothing")],
+    "PHOTOS": [("ask", "Ask me what to do"), ("import", "Import photos and videos"),
+               ("open", "Open the folder"), ("nothing", "Do nothing")],
+    "MUSIC": [("ask", "Ask me what to do"), ("play", "Play the music"),
+              ("open", "Open the folder"), ("nothing", "Do nothing")],
+}
+KIND_SETTING = {"drive": "DRIVES", "photos": "PHOTOS", "music": "MUSIC"}
+
+PHOTO_EXT = {"jpg", "jpeg", "png", "gif", "heic", "heif", "avif", "webp", "tif", "tiff", "bmp",
+             "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf",
+             "pef", "srw", "x3f", "3fr", "erf", "kdc", "mrw", "rwl", "iiq"}
+VIDEO_EXT = {"mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "mpg", "mpeg", "wmv",
+             "webm", "insv", "lrv"}
+AUDIO_EXT = {"mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif",
+             "ape", "mka", "mpc", "wv", "m4b"}
+CAMERA_SCHEMES = {"gphoto2"}             # cameras over PTP: the whole device is photos
+PHONE_SCHEMES = {"mtp", "afc"}           # phones and players (MTP), iPhones and iPods (AFC)
+DEVICE_SCHEMES = CAMERA_SCHEMES | PHONE_SCHEMES
+ATTRS = "standard::name,standard::type,standard::size,time::modified"
+
+
+def log(msg):
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(LOG, "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------- settings --
+
+def load_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF) as fh:
+            for line in fh:
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.rstrip("\n").split("=", 1)
+                    conf[k.strip()] = v.strip()
+    except OSError:
+        pass
+    for key, choices in CHOICES.items():
+        if conf.get(key) not in [c for c, _label in choices]:
+            conf[key] = DEFAULTS[key]
+    return conf
+
+
+def save_conf(conf):
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write("# AutoPlay (firox-autoplay): what happens when you plug in a device\n")
+        for k in DEFAULTS:
+            fh.write(f"{k}={conf.get(k, DEFAULTS[k])}\n")
+    os.replace(tmp, CONF)
+
+
+def policy_forbids():
+    """A policy (firox-policy) has turned AutoPlay off on this computer."""
+    try:
+        with open(MANAGED_JSON) as fh:
+            return (json.load(fh).get("settings") or {}).get("devices.autoplay") is False
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def turned_on():
+    return load_conf().get("ENABLED") == "1" and not policy_forbids()
+
+
+# ---------------------------------------------------------- what's on it --
+
+def location(text):
+    """A Gio.File for a path or a URI."""
+    return Gio.File.new_for_commandline_arg(text)
+
+
+def entries(folder, limit=5000):
+    """(name, is_dir, size, mtime, Gio.File) in FOLDER; nothing if it can't be read."""
+    try:
+        it = folder.enumerate_children(ATTRS, Gio.FileQueryInfoFlags.NONE, None)
+    except GLib.Error:
+        return
+    try:
+        for n, info in enumerate(iter(lambda: it.next_file(None), None)):
+            if n >= limit:
+                break
+            name = info.get_name()
+            mtime = info.get_attribute_uint64("time::modified") if info.has_attribute("time::modified") else 0
+            yield (name, info.get_file_type() == Gio.FileType.DIRECTORY, info.get_size(), mtime,
+                   folder.get_child(name))
+    except GLib.Error:
+        return
+    finally:
+        try:
+            it.close(None)
+        except GLib.Error:
+            pass
+
+
+def find_folders(root, wanted, depth=2):
+    """Folders named WANTED (any case) in ROOT or up to DEPTH levels down
+    (an MTP phone keeps DCIM in its storage folder: mtp://phone/Internal storage/DCIM)."""
+    found, level = [], [root]
+    for _ in range(depth + 1):
+        deeper = []
+        for folder in level:
+            for name, is_dir, _size, _mtime, child in entries(folder, limit=500):
+                if not is_dir or name.startswith("."):
+                    continue
+                if name.lower() == wanted.lower():
+                    found.append(child)
+                else:
+                    deeper.append(child)
+        level = deeper
+    return found
+
+
+def ext(name):
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+def count_audio(folders, depth=3, budget=1500):
+    """How many music files there are in FOLDERS (looking at up to BUDGET entries)."""
+    audio, seen, level = 0, 0, list(folders)
+    for _ in range(depth + 1):
+        deeper = []
+        for folder in level:
+            for name, is_dir, _size, _mtime, child in entries(folder, limit=budget):
+                seen += 1
+                if seen > budget:
+                    return audio
+                if is_dir:
+                    if not name.startswith("."):
+                        deeper.append(child)
+                elif ext(name) in AUDIO_EXT:
+                    audio += 1
+        level = deeper
+    return audio
+
+
+def scan(root):
+    """What's on ROOT (a Gio.File): {"kind": drive|photos|music, "photos": [Gio.File],
+    "music": Gio.File or None, "scheme", "audio": n}."""
+    scheme = root.get_uri_scheme() or "file"
+    dcim = find_folders(root, "DCIM")
+    music_dirs = find_folders(root, "Music")
+    # a music player keeps its songs in Music, or straight on the drive
+    audio = count_audio(music_dirs) if music_dirs else count_audio([root], depth=2, budget=600)
+    # a camera over PTP is all photos, wherever it keeps them; anything else
+    # (phones, iPhones, memory cards) keeps them in DCIM
+    photos = (dcim or [root]) if scheme in CAMERA_SCHEMES else dcim
+    music = audio >= MIN_SONGS           # (not for a stray song or two)
+    kind = "photos" if photos else "music" if music else "drive"
+    return {"kind": kind, "photos": photos, "scheme": scheme, "audio": audio,
+            "music": (music_dirs[0] if music_dirs else root) if music else None}
+
+
+def is_backup_drive(root):
+    try:
+        return root.get_child(BACKUP_FOLDER).query_file_type(Gio.FileQueryInfoFlags.NONE, None) == \
+            Gio.FileType.DIRECTORY
+    except GLib.Error:
+        return False
+
+
+def device_name(root):
+    try:
+        mount = root.find_enclosing_mount(None)
+    except GLib.Error:
+        return root.get_basename() or root.get_uri()
+    vol = mount.get_volume()
+    return (vol and (vol.get_uuid() or vol.get_identifier("uuid"))) or mount.get_uuid() or mount.get_name()
+
+
+# ----------------------------------------------------------------- import --
+
+def media_files(source, depth=8):
+    """(relative path, Gio.File, size, mtime) of every photo and video in SOURCE."""
+    out, level = [], [(source, "")]
+    for _ in range(depth + 1):
+        deeper = []
+        for folder, rel in level:
+            for name, is_dir, size, mtime, child in entries(folder, limit=100000):
+                path = f"{rel}/{name}" if rel else name
+                if is_dir:
+                    if not name.startswith("."):
+                        deeper.append((child, path))
+                elif ext(name) in PHOTO_EXT | VIDEO_EXT and not name.startswith("._"):
+                    out.append((path, child, size, mtime))
+        level = deeper
+    return sorted(out, key=lambda t: (t[3], t[0]))
+
+
+def load_imported():
+    try:
+        with open(IMPORTED) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_imported(data):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = IMPORTED + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, IMPORTED)
+
+
+def pictures_folder():
+    return GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.join(HOME, "Pictures")
+
+
+def free_name(folder, name, size):
+    """Where NAME goes in FOLDER: (path, already_there). A file with the same
+    name and size is taken to be this one, imported before."""
+    path = os.path.join(folder, name)
+    stem, dot, suffix = name.rpartition(".")
+    if not dot:
+        stem, suffix = name, ""
+    n = 2
+    while os.path.exists(path):
+        try:
+            if os.path.getsize(path) == size:
+                return path, True
+        except OSError:
+            pass
+        path = os.path.join(folder, f"{stem} ({n}){dot}{suffix}")
+        n += 1
+    return path, False
+
+
+class Importer:
+    """Copy what's new from a device's photo folders into Pictures/YYYY-MM-DD."""
+
+    def __init__(self, root, device=None, progress=None, cancellable=None):
+        self.root = root
+        self.device = device or device_name(root)
+        self.progress = progress or (lambda *_a: None)     # (done, total, name)
+        self.cancellable = cancellable or Gio.Cancellable()
+        self.dest = os.path.join(pictures_folder(), time.strftime("%Y-%m-%d"))
+        self.copied = self.skipped = 0
+        self.failed = []
+
+    def plan(self):
+        sources = scan(self.root)["photos"]
+        files = []
+        for source in sources:
+            prefix = source.get_basename() or ""
+            for rel, gfile, size, mtime in media_files(source):
+                files.append((f"{prefix}/{rel}", gfile, size, mtime))
+        done = set(load_imported().get(self.device, []))
+        new = [f for f in files if f"{f[0]}|{f[2]}" not in done]
+        self.skipped = len(files) - len(new)
+        return new
+
+    def run(self):
+        new = self.plan()
+        if not new:
+            return
+        os.makedirs(self.dest, exist_ok=True)
+        imported = load_imported()
+        mine = imported.setdefault(self.device, [])
+        for n, (rel, gfile, size, mtime) in enumerate(new):
+            if self.cancellable.is_cancelled():
+                break
+            name = rel.rsplit("/", 1)[-1]
+            self.progress(n, len(new), name)
+            path, there = free_name(self.dest, name, size)
+            if not there:
+                try:
+                    gfile.copy(Gio.File.new_for_path(path), Gio.FileCopyFlags.NONE, self.cancellable, None)
+                    if mtime:
+                        os.utime(path, (mtime, mtime))     # keep when it was taken, for sorting by date
+                except GLib.Error as e:
+                    if e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                        break
+                    self.failed.append((name, e.message))
+                    continue
+                self.copied += 1
+            mine.append(f"{rel}|{size}")
+            if n % 25 == 24:
+                imported[self.device] = mine[-REMEMBER:]
+                save_imported(imported)
+        imported[self.device] = mine[-REMEMBER:]
+        save_imported(imported)
+        self.progress(len(new), len(new), "")
+
+
+def import_ui(root, device=None):
+    """The import, with a progress window, then a notification."""
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Pango
+
+    cancellable = Gio.Cancellable()
+    win = Gtk.Window(title="Import Photos and Videos")
+    win.set_default_size(420, -1)
+    win.set_icon_name("camera-photo")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, border_width=16)
+    win.add(box)
+    label = Gtk.Label(label="Looking for photos and videos…", xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+    bar = Gtk.ProgressBar()
+    cancel = Gtk.Button(label="Cancel", halign=Gtk.Align.END)
+    cancel.connect("clicked", lambda _b: (cancellable.cancel(), cancel.set_sensitive(False)))
+    win.connect("delete-event", lambda *_a: (cancellable.cancel(), True)[1])
+    for w in (label, bar, cancel):
+        box.pack_start(w, False, False, 0)
+    win.show_all()
+
+    def progress(done, total, name):
+        def show():
+            bar.set_fraction(done / total if total else 1)
+            label.set_text(f"Copying {done + 1} of {total}: {name}" if name else "Finishing…")
+            return False
+        GLib.idle_add(show)
+
+    importer = Importer(root, device, progress, cancellable)
+
+    def work():
+        try:
+            importer.run()
+        except Exception as e:           # report it rather than leave the window up
+            importer.failed.append(("", str(e)))
+            log(f"import from {root.get_uri()} failed: {e}")
+        GLib.idle_add(finished)
+
+    def finished():
+        win.destroy()
+        Gtk.main_quit()
+        return False
+
+    threading.Thread(target=work, daemon=True).start()
+    Gtk.main()
+
+    rel_dest = os.path.relpath(importer.dest, HOME)
+    if importer.copied:
+        what = "photo or video" if importer.copied == 1 else "photos and videos"
+        body = f"{importer.copied} {what} copied to {rel_dest}."
+        if importer.failed:
+            body += f" {len(importer.failed)} couldn't be copied (see {os.path.relpath(LOG, HOME)})."
+        if cancellable.is_cancelled():
+            body += " The import was cancelled before the end."
+        for name, why in importer.failed:
+            log(f"import: couldn't copy {name}: {why}")
+        if notify("Photos imported", body, "camera-photo", [("open", "Open folder")]) in ("open", "default"):
+            spawn(["firox-explorer", importer.dest])
+    elif importer.failed:
+        for name, why in importer.failed:
+            log(f"import: couldn't copy {name}: {why}")
+        notify("Couldn't import photos", importer.failed[0][1], "dialog-warning")
+    elif not cancellable.is_cancelled():
+        why = ("Everything on it was imported before." if importer.skipped
+               else "There are no photos or videos on it.")
+        notify("No new photos or videos", why, "camera-photo")
+    return 0
+
+
+# ----------------------------------------------------------------- daemon --
+
+def notify(summary, body, icon, actions=(), wait=True):
+    """A notification; with ACTIONS ([(key, label)]), wait and return the key
+    of the button clicked ("default" for a click on the notification)."""
+    argv = ["notify-send", "-a", "AutoPlay", "-i", icon]
+    for key, label in actions:
+        argv += ["-A", f"{key}={label}"]
+    if actions:
+        argv += ["-A", f"default={actions[0][1]}", "--wait"]
+    argv += [summary, body]
+    try:
+        if not actions:
+            subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return ""
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
+        choice = r.stdout.strip()
+        return actions[0][0] if choice == "default" else choice
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def spawn(argv):
+    try:
+        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log(f"couldn't start {argv[0]}: {e}")
+
+
+def local_or_uri(gfile):
+    """A path programs like VLC can open: the file's own, or gvfs's FUSE view of it."""
+    return gfile.get_path() or gfile.get_uri()
+
+
+def offer(root, name, device):
+    """Look at what was plugged in and do what the settings say (or ask)."""
+    if is_backup_drive(root):
+        log(f"{name}: the backup drive, left to firox-backup")
+        return
+    info = scan(root)
+    kind, scheme = info["kind"], info["scheme"]
+    setting = load_conf()[KIND_SETTING[kind]]
+    log(f"{name} ({root.get_uri()}): {kind}, {setting}")
+    if setting == "nothing":
+        return
+
+    buttons = []
+    if info["photos"]:
+        buttons.append(("import", "Import photos and videos"))
+    if info["music"] is not None:
+        buttons.append(("play", "Play music"))
+    buttons.append(("open", "Open folder"))
+    if setting == "ask":
+        if kind == "photos":
+            icon = "phone" if scheme in PHONE_SCHEMES else "camera-photo"
+            body = "Import its photos and videos into Pictures, or open it to look?"
+        elif kind == "music":
+            icon = "multimedia-player"
+            body = f"{info['audio']}{'+' if info['audio'] >= 100 else ''} songs. Play them, or open it?"
+        else:
+            icon = "phone" if scheme in PHONE_SCHEMES else "drive-removable-media"
+            body = "It's ready to use."
+        choice = notify(name, body, icon, buttons)
+    else:
+        choice = setting
+    if choice == "open":
+        spawn(["firox-explorer", root.get_uri()])
+    elif choice == "import" and info["photos"]:
+        spawn([os.path.abspath(sys.argv[0]), "import", root.get_uri(), "--device", device])
+    elif choice == "play" and info["music"] is not None:
+        spawn(["vlc", local_or_uri(info["music"])])
+
+
+def wanted(vol):
+    """A device AutoPlay should handle: removable, or a phone, camera or player."""
+    root = vol.get_activation_root()
+    if root is not None and root.get_uri_scheme() in DEVICE_SCHEMES:
+        return True
+    if not vol.can_mount():
+        return False
+    drive = vol.get_drive()
+    if drive is not None and (drive.is_removable() or drive.is_media_removable()):
+        return True
+    return vol.should_automount()
+
+
+def daemon():
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    started = time.monotonic()
+    monitor = Gio.VolumeMonitor.get()
+
+    def handle(vol):
+        mount = vol.get_mount()
+        if mount is None:
+            return
+        name = vol.get_name() or mount.get_name()
+        device = vol.get_uuid() or vol.get_identifier("uuid") or mount.get_uuid() or name
+        threading.Thread(target=offer, args=(mount.get_root(), name, device), daemon=True).start()
+
+    def mounted(vol, res):
+        try:
+            vol.mount_finish(res)
+        except GLib.Error as e:
+            if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.FAILED_HANDLED):
+                log(f"couldn't mount {vol.get_name()}: {e.message}")
+                notify(f"Couldn't open {vol.get_name()}", e.message, "dialog-warning")
+            return
+        handle(vol)
+
+    def added(_monitor, vol):
+        if time.monotonic() - started < GRACE or not turned_on() or not wanted(vol):
+            return
+        log(f"plugged in: {vol.get_name()}")
+        if vol.get_mount() is not None:  # something else mounted it already
+            handle(vol)
+        else:
+            # (a GTK mount operation: it asks for an encrypted drive's password)
+            vol.mount(Gio.MountMountFlags.NONE, Gtk.MountOperation.new(None), None, mounted)
+
+    if policy_forbids():
+        return 0
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        open(LOG, "w").close()           # a fresh log each session
+    except OSError:
+        pass
+    monitor.connect("volume-added", added)
+    Gtk.main()
+    return 0
+
+
+# --------------------------------------------------------------- settings --
+
+def settings_ui():
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    conf = load_conf()
+    forbidden = policy_forbids()
+    dlg = Gtk.Dialog(title="AutoPlay")
+    dlg.set_icon_name("media-removable")
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dlg.add_button("Apply", Gtk.ResponseType.APPLY)
+    dlg.set_default_size(460, -1)
+    box = dlg.get_content_area()
+    box.set_spacing(10)
+    box.set_border_width(16)
+
+    header = Gtk.Box(spacing=12)
+    header.pack_start(Gtk.Image.new_from_icon_name("media-removable", Gtk.IconSize.DIALOG), False, False, 0)
+    header.pack_start(Gtk.Label(xalign=0, wrap=True, max_width_chars=48,
+                                label="Choose what happens when you plug in a USB drive, a memory card, "
+                                      "a music player, a phone or a camera."), True, True, 0)
+    box.pack_start(header, False, False, 0)
+
+    enabled = Gtk.CheckButton(label="Use AutoPlay for drives, phones, cameras and music players")
+    enabled.set_active(conf["ENABLED"] == "1" and not forbidden)
+    box.pack_start(enabled, False, False, 0)
+
+    grid = Gtk.Grid(row_spacing=8, column_spacing=12, margin_start=26)
+    combos = {}
+    rows = [("DRIVES", "drive-removable-media", "USB drives and memory cards"),
+            ("PHOTOS", "camera-photo", "Cameras and phones (photos)"),
+            ("MUSIC", "multimedia-player", "Music players")]
+    for i, (key, icon, title) in enumerate(rows):
+        grid.attach(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.LARGE_TOOLBAR), 0, i, 1, 1)
+        grid.attach(Gtk.Label(label=title, xalign=0), 1, i, 1, 1)
+        combo = Gtk.ComboBoxText()
+        for value, label in CHOICES[key]:
+            combo.append(value, label)
+        combo.set_active_id(conf[key])
+        grid.attach(combo, 2, i, 1, 1)
+        combos[key] = combo
+    box.pack_start(grid, False, False, 0)
+
+    note = Gtk.Label(xalign=0, wrap=True, max_width_chars=52,
+                     label=f"Imported photos and videos go into {os.path.relpath(pictures_folder(), HOME)}, "
+                           "in a folder named for the day; ones imported before are skipped. Nothing is "
+                           "deleted from the device. Remove a drive with Eject in Firox Explorer before "
+                           "unplugging it.")
+    note.get_style_context().add_class("dim-label")
+    box.pack_start(note, False, False, 0)
+    if forbidden:
+        warn = Gtk.Label(xalign=0, wrap=True, max_width_chars=52,
+                         label="Your organization's policy has turned AutoPlay off on this computer.")
+        box.pack_start(warn, False, False, 0)
+        enabled.set_sensitive(False)
+
+    def sync(*_a):
+        grid.set_sensitive(enabled.get_active() and not forbidden)
+    enabled.connect("toggled", sync)
+    sync()
+    dlg.show_all()
+    if dlg.run() == Gtk.ResponseType.APPLY and not forbidden:
+        conf["ENABLED"] = "1" if enabled.get_active() else "0"
+        for key, combo in combos.items():
+            conf[key] = combo.get_active_id() or DEFAULTS[key]
+        save_conf(conf)
+    dlg.destroy()
+    return 0
+
+
+# ------------------------------------------------------------------- main --
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd in ("", "settings"):
+        return settings_ui()
+    if cmd == "daemon":
+        return daemon()
+    if cmd == "status":
+        conf = load_conf()
+        for k in DEFAULTS:
+            print(f"{k}={conf[k]}")
+        if policy_forbids():
+            print("# turned off by a policy (devices.autoplay)")
+        return 0
+    if cmd in ("import", "check") and len(argv) > 2:
+        root = location(argv[2])
+        if cmd == "check":
+            info = scan(root)
+            print(f"kind: {info['kind']}")
+            print(f"photos: {', '.join(f.get_uri() for f in info['photos']) or '-'}")
+            print(f"music: {info['music'].get_uri() if info['music'] else '-'} ({info['audio']} song{'' if info['audio'] == 1 else 's'} found)")
+            print(f"backup drive: {'yes' if is_backup_drive(root) else 'no'}")
+            print(f"device: {device_name(root)}")
+            return 0
+        device = argv[argv.index("--device") + 1] if "--device" in argv[3:-1] else None
+        return import_ui(root, device)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

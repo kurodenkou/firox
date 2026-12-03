@@ -89,7 +89,9 @@ PACKAGES=(
     qt6-qtsvg                    # SVG wallpapers on the desktop
     lxqt-archiver
     gvfs
-    gvfs-mtp
+    gvfs-mtp                     # MTP: phones, newer music players (Explorer, firox-autoplay)
+    gvfs-gphoto2                 # PTP: cameras
+    gvfs-afc                     # iPhones and iPods (pulls in usbmuxd)
     gvfs-smb
     gvfs-fuse                    # network places as folders for every program
     fuse-libs                    # libfuse.so.2: AppImages mount themselves with it

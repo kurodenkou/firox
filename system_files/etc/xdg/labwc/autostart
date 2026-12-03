@@ -87,6 +87,10 @@ firox-power battery-watch >/dev/null 2>&1 &
 
 # Backups every hour, and when the backup drive is plugged in (firox-backup)
 firox-backup watch >/dev/null 2>&1 &
+# AutoPlay: what happens when you plug in a drive, phone, camera or music
+# player (firox-autoplay; Settings > AutoPlay). Its log:
+# ~/.local/state/firox/autoplay.log
+firox-autoplay daemon >/dev/null 2>&1 &
 # Sync between Firox computers, if it's on (firox-sync)
 firox-sync daemon >/dev/null 2>&1 &
 # Let paired computers stream this one, if it's on (firox-stream)
