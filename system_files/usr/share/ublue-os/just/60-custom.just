@@ -330,8 +330,9 @@ darling ACTION="shell":
     URL="https://github.com/darlinghq/darling/releases/download/${VERSION}/${ZIP}"
     APPS="${HOME}/.local/share/applications"
     ENTRY="${APPS}/firox-darling.desktop"
-    # ujust darling build: Firox's Darling (upstream plus the ARM64 JIT),
-    # built in a Fedora container like the host, from REPO at REF
+    # ujust darling build: Firox's Darling (upstream plus BoxArm, an ARM64
+    # CPU core on a JIT), built in a Fedora container like the host, from
+    # REPO at REF
     SOURCE_LABEL=org.firox.darling.source
     REPO=https://github.com/kurodenkou/firox-darling-clean.git
     REF=main
@@ -419,10 +420,9 @@ darling ACTION="shell":
 
         step "Installing what the build needs (dnf)..."
         logged as_root bash "${src}/install-prereqs.sh"
-        if ! as_root test -f /usr/local/lib64/libdynarmic.a; then
-            step "Building Dynarmic (the ARM64 JIT)..."
-            logged as_root bash "${src}/build-dynarmic.sh"
-        fi
+        # (The ARM64 CPU core, BoxArm, and its Dynarmic JIT are built with
+        # Darling itself, from src/boxarm and its submodule: there's no
+        # separate Dynarmic step any more.)
 
         step "Configuring Darling..."
         logged as_you cmake -S "${src}" -B "${build}" \
