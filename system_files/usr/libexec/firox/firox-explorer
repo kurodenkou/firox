@@ -39,6 +39,7 @@ session only, with passwords in your login keyring (see firox_mounts).
 import configparser
 import contextlib
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -264,75 +265,215 @@ def write_bookmarks(marks):
 
 # --------------------------------------------------------- file operations --
 
+# cp, mv and gio report what they couldn't keep about a file they did copy
+# (its dates, permissions, owner or extended attributes: usual on USB drives,
+# memory cards and network folders) the same way as real failures, and exit
+# with an error. Those are notes, not problems: nothing is missing.
+MINOR_COPY_MESSAGE = re.compile(
+    r"preserv|ownership|extended attribute|setting (times|attributes|permissions)|"
+    r"error setting (permissions|owner|modification|access)|access time", re.I)
+
+
+def tree_size(path):
+    """Bytes in the regular files at PATH (a file or a folder, not following links)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    if not os.path.isdir(path) or os.path.islink(path):
+        return st.st_size if os.path.isfile(path) else 0
+    total = 0
+    for top, _dirs, files in os.walk(path, onerror=lambda _e: None):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(top, name))
+            except OSError:
+                continue
+            if not os.path.islink(os.path.join(top, name)):
+                total += st.st_size
+    return total
+
+
 class Job:
-    """Copy/move/delete in the background with a small progress window if it
-    takes more than a moment."""
+    """Copy, move or delete in the background, with a progress window if it
+    takes more than a moment.
+
+    STEPS are (label, argv), or for copies and moves (label, argv, source,
+    target) with local paths: then the bar shows how much of the total size
+    has been copied (measured on the target as it grows), otherwise how many
+    steps are done. What the commands print goes to a Details log in the same
+    window, not a separate error box. Notes about dates or permissions that
+    couldn't be kept (MINOR_COPY_MESSAGE) are listed there but aren't problems:
+    with only those, the window says so and closes by itself."""
+
+    AUTO_CLOSE = 6          # seconds a window with only notes stays up
 
     def __init__(self, parent, title, steps, done):
         self.parent, self.title, self.steps, self.done = parent, title, steps, done
         self.proc = None
         self.cancelled = False
-        self.errors = []
+        self.finished = False
+        self.errors, self.notes = [], []     # problem lines, minor notes
         self.dialog = None
+        self.total = None                    # bytes, when every step has a local source
+        self.done_bytes = 0                  # in the steps finished so far
+        self.current_bytes = 0               # in the current step's target
+        self.current_target = None
+        self.step_index = 0
+        self.step_label = title + "…"
+        self.auto_close = False
         GLib.timeout_add(600, self.show_progress)
         threading.Thread(target=self.run, daemon=True).start()
+        threading.Thread(target=self.measure, daemon=True).start()
+
+    # -- the window
 
     def show_progress(self):
-        if self.steps is None:
+        if self.dialog is not None or (self.finished and not self.errors):
             return False
         self.dialog = Gtk.Dialog(title=self.title, transient_for=self.parent, modal=False)
-        self.dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        self.dialog.set_default_size(460, -1)
+        self.button = self.dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
         box = self.dialog.get_content_area()
         box.set_border_width(14)
         box.set_spacing(8)
-        self.label = Gtk.Label(label=self.title + "…", xalign=0)
+        self.label = Gtk.Label(label=self.step_label, xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
         box.pack_start(self.label, False, False, 0)
         self.bar = Gtk.ProgressBar()
         box.pack_start(self.bar, False, False, 0)
-        self.dialog.connect("response", lambda *_: self.cancel())
+        self.amount = Gtk.Label(xalign=0)
+        self.amount.get_style_context().add_class("dim-label")
+        box.pack_start(self.amount, False, False, 0)
+
+        self.details = Gtk.Expander(label="Details")
+        self.details.connect("notify::expanded", lambda *_: self.keep_open())
+        self.log_view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=4, right_margin=4)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_size_request(-1, 160)
+        scroll.add(self.log_view)
+        self.details.add(scroll)
+        box.pack_start(self.details, True, True, 0)
+        self.dialog.connect("response", lambda *_: self.close() if self.finished else self.cancel())
+        self.dialog.connect("delete-event", lambda *_: (self.close() if self.finished else self.cancel(), True)[1])
         self.dialog.show_all()
-        GLib.timeout_add(150, self.pulse)
+        self.details.set_visible(bool(self.errors or self.notes))
+        for line in self.errors + self.notes:
+            self.append_log(line)
+        GLib.timeout_add(200, self.tick)
         return False
 
-    def pulse(self):
+    def tick(self):
+        if self.dialog is None or self.finished:      # (finish has the last word on the label)
+            return False
+        self.label.set_text(self.step_label)
+        total = self.total
+        if total:
+            done = min(total, self.done_bytes + self.current_bytes)
+            self.bar.set_fraction(done / total)
+            self.amount.set_text(f"{GLib.format_size(done)} of {GLib.format_size(total)}")
+        elif len(self.steps or ()) > 1:
+            self.bar.set_fraction(self.step_index / len(self.steps))
+        else:
+            self.bar.pulse()
+        return True
+
+    def append_log(self, line):
         if self.dialog is None:
             return False
-        self.bar.pulse()
-        return True
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), line + "\n")
+        self.details.set_visible(True)
+        return False
+
+    def keep_open(self):
+        self.auto_close = False
+
+    def close(self):
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
 
     def cancel(self):
         self.cancelled = True
         if self.proc is not None:
             self.proc.terminate()
 
+    # -- the work (in threads)
+
+    def measure(self):
+        """The current step's target size, every half second, for the bar."""
+        while not self.finished:
+            target = self.current_target
+            if target is not None:
+                self.current_bytes = tree_size(target)
+            time.sleep(0.5)
+
+    def log(self, line):
+        (self.notes if MINOR_COPY_MESSAGE.search(line) else self.errors).append(line)
+        GLib.idle_add(self.append_log, line)
+
     def run(self):
-        total = len(self.steps)
-        for i, (label, argv) in enumerate(self.steps):
+        steps = self.steps
+        sizes = None
+        if all(len(step) == 4 and step[2] for step in steps):
+            sizes = [tree_size(step[2]) for step in steps]
+            self.total = sum(sizes) or None
+        env = dict(os.environ, LC_ALL="C.UTF-8")      # messages MINOR_COPY_MESSAGE can read
+        for i, step in enumerate(steps):
             if self.cancelled:
                 break
-            GLib.idle_add(self.set_label, f"{label} ({i + 1} of {total})")
+            label, argv = step[0], step[1]
+            self.step_index = i
+            self.step_label = f"{label} ({i + 1} of {len(steps)})" if len(steps) > 1 else label
+            self.current_bytes = 0
+            self.current_target = step[3] if sizes is not None else None
             try:
                 self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.PIPE, text=True)
-                _out, err = self.proc.communicate()
-                if self.proc.returncode != 0 and not self.cancelled:
-                    self.errors.append((err or "").strip() or f"{label} failed")
+                                             stderr=subprocess.PIPE, text=True, errors="replace", env=env)
+                said = False
+                for line in self.proc.stderr:
+                    line = line.rstrip("\n")
+                    if line.strip():
+                        said = True
+                        self.log(line)
+                self.proc.wait()
+                if self.proc.returncode != 0 and not said and not self.cancelled:
+                    self.log(f"{label}: failed")
             except OSError as e:
-                self.errors.append(str(e))
-        steps, self.steps = self.steps, None
+                self.log(f"{label}: {e}")
+            self.current_target = None
+            if sizes is not None:
+                self.done_bytes += sizes[i]
+        self.steps = None
+        self.finished = True
         GLib.idle_add(self.finish)
 
-    def set_label(self, text):
-        if self.dialog is not None:
-            self.label.set_text(text)
-        return False
-
     def finish(self):
+        if self.cancelled:
+            self.close()
+        elif self.errors:
+            if self.dialog is None:
+                self.show_progress()
+            n = len(self.errors)
+            self.label.set_text(f"{self.title}: done, but {n} problem{'s' if n != 1 else ''} "
+                                "(see Details)")
+            self.details.set_expanded(True)
+            self.button.set_label("Close")
+        elif self.notes and self.dialog is not None:
+            self.label.set_text(f"{self.title}: done. Some dates or permissions couldn't be kept here, "
+                                "which is usual on USB drives and network folders.")
+            self.label.set_line_wrap(True)
+            self.label.set_ellipsize(Pango.EllipsizeMode.NONE)
+            self.button.set_label("Close")
+            self.auto_close = not self.details.get_expanded()    # (not while you're reading them)
+            GLib.timeout_add_seconds(self.AUTO_CLOSE, lambda: self.auto_close and self.close() and False)
+        else:
+            self.close()
         if self.dialog is not None:
-            self.dialog.destroy()
-            self.dialog = None
-        if self.errors:
-            error_box(self.parent, f"{self.title}: something went wrong", "\n".join(self.errors[:6]))
+            self.bar.set_fraction(1)
+            if self.total:
+                self.amount.set_text(f"{GLib.format_size(self.total)} of {GLib.format_size(self.total)}")
         self.done()
         return False
 
@@ -1717,7 +1858,7 @@ class Explorer(Gtk.ApplicationWindow):
             else:
                 target = unique_path(dest, base)
                 argv = ["gio", "move" if move else "copy", "--", uri, target]
-            steps.append((f"{'Moving' if move else 'Copying'} {os.path.basename(target)}", argv))
+            steps.append((f"{'Moving' if move else 'Copying'} {os.path.basename(target)}", argv, src, target))
         if steps:
             Job(self, "Moving files" if move else "Copying files", steps, self.update_status)
 
