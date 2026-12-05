@@ -299,40 +299,40 @@ remove-nvidia:
     sudo bootc switch "${target}" || exit 1
     echo "Restart to finish:  systemctl reboot"
 
-# Darling (darlinghq.org) runs macOS programs on Linux. It's experimental:
-# command-line programs work best, and most apps with windows don't run yet.
-# It goes in a container of its own (podman, Ubuntu 24.04, which Darling's
-# packages are built for), so it can't affect the rest of Firox, and adds a
-# "macOS Terminal" to the Start menu. Your macOS files are in ~/.darling.
-# (Not Distrobox: on image-based systems it mounts /sysroot with options
-# that newer podman refuses.)
-#   ujust darling install   download Darling and set it up (about 900 MB)
-#   ujust darling build     build Firox's Darling from source instead, with
-#                           ARM64 support: runs Apple Silicon (ARM64-only)
-#                           apps through a JIT. Hours, and about 40 GB
+# Darling (darlinghq.org) runs macOS programs on Linux. Firox's Darling
+# (github.com/kurodenkou/firox-darling-clean) adds ARM64 support: apps made
+# only for Apple Silicon run through BoxArm, a CPU core on a JIT. It's
+# experimental: command-line programs work best, and many apps with windows
+# don't run yet. It goes in a container of its own (podman, Fedora: the
+# release Darling's RPMs are built for), so it can't affect the rest of
+# Firox, and adds a "macOS Terminal" to the Start menu. Your macOS files are
+# in ~/.darling. (Not Distrobox: on image-based systems it mounts /sysroot
+# with options that newer podman refuses.)
+#   ujust darling install   install the latest release of Firox's Darling
+#                           (its RPMs; about 1.5 GB with what they need)
+#   ujust darling build     build it from source instead, to try changes that
+#                           aren't released yet. Hours, and about 40 GB
 #   ujust darling           open a macOS shell (the same as the Start menu)
-#   ujust darling update    reinstall Darling (after a Firox update moves it
-#                           on); a source build is updated and rebuilt
+#   ujust darling update    update to the latest release (a source build is
+#                           updated and rebuilt)
 #   ujust darling remove    take it out again (~/.darling is kept)
-#   ujust darling status    whether it's installed
+#   ujust darling status    whether it's installed, and which version
 [group('Firox Linux')]
 darling ACTION="shell":
     #!/usr/bin/bash
     set -euo pipefail
     BOX=darling
     LABEL=org.firox.darling
-    IMAGE=docker.io/library/ubuntu:24.04
-    # Darling's release: its prebuilt packages and their SHA-256 (from the
-    # release page; the download is refused if it doesn't match)
-    VERSION=v0.1.20260608
-    ZIP=debs_20260608.zip
-    SHA256=27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd
-    URL="https://github.com/darlinghq/darling/releases/download/${VERSION}/${ZIP}"
     APPS="${HOME}/.local/share/applications"
     ENTRY="${APPS}/firox-darling.desktop"
-    # ujust darling build: Firox's Darling (upstream plus BoxArm, an ARM64
-    # CPU core on a JIT), built in a Fedora container like the host, from
-    # REPO at REF
+    # ujust darling install: the latest release, whose Darling-Fedora<N>.tar.gz
+    # holds the RPMs, built for Fedora N. The download is checked against the
+    # SHA-256 GitHub publishes for it.
+    RELEASES=https://api.github.com/repos/kurodenkou/firox-darling-clean/releases/latest
+    RPM_LABEL=org.firox.darling.rpm
+    FEDORA_LABEL=org.firox.darling.fedora
+    # ujust darling build: Firox's Darling built from REPO at REF in a Fedora
+    # container like the host
     SOURCE_LABEL=org.firox.darling.source
     REPO=https://github.com/kurodenkou/firox-darling-clean.git
     REF=main
@@ -340,26 +340,39 @@ darling ACTION="shell":
     LOG="${HOME}/.cache/firox-darling-build.log"
 
     exists() { podman container exists "${BOX}" 2>/dev/null; }
-    ours() { [ "$(podman container inspect -f "{{{{ index .Config.Labels \"${LABEL}\" }}" "${BOX}" 2>/dev/null)" = 1 ]; }
+    label() { podman container inspect -f "{{{{ index .Config.Labels \"$1\" }}" "${BOX}" 2>/dev/null || true; }
+    ours() { [ "$(label "${LABEL}")" = 1 ]; }
+    from_rpms() { [ "$(label "${RPM_LABEL}")" = 1 ]; }
+    from_source() { [ "$(label "${SOURCE_LABEL}")" = 1 ]; }
     need_box() { ours || { echo "Darling isn't installed. To install it: ujust darling install"; exit 1; }; }
     # The container stops when you log off or restart; it starts again as needed
     up() { podman start "${BOX}" >/dev/null; }
     as_root() { up; podman exec --user root "${BOX}" "$@"; }
     as_you() { up; podman exec --user "$(id -u):$(id -g)" --workdir "${HOME}" "${BOX}" "$@"; }
-    from_source() { [ "$(podman container inspect -f "{{{{ index .Config.Labels \"${SOURCE_LABEL}\" }}" "${BOX}" 2>/dev/null)" = 1 ]; }
+    stop_darling() { podman exec --user "$(id -u)" "${BOX}" darling shutdown >/dev/null 2>&1 || true; }
+    installed_version() { as_root rpm -q --qf '%{VERSION}' darling 2>/dev/null || true; }
+    check_host() {
+        command -v podman >/dev/null || { echo "podman is missing, and Darling is set up with it."; exit 1; }
+        if [ "$(uname -m)" != x86_64 ]; then
+            echo "Darling needs a 64-bit Intel or AMD processor (this one is $(uname -m))."
+            exit 1
+        fi
+    }
 
     # The container: you, with your home folder, inside. Darling builds its
     # macOS files in ~/.darling with its own namespaces and overlay mount,
     # which needs --privileged (still only your rights: rootless). SELinux
-    # labels are left alone rather than relabelling your home.
+    # labels are left alone rather than relabelling your home. A Darling
+    # container made here is replaced without asking again (whoever called
+    # this has said so); one made some other way is only replaced if you say.
     create_box() {   # IMAGE [extra podman create options]
         local image=$1; shift
         if exists; then
-            # Not one this made (an earlier attempt with Distrobox, say), or
-            # the other kind of Darling
-            read -rp "There's already a container called \"${BOX}\". Replace it? [y/N] " answer
-            [[ "${answer}" =~ ^[Yy] ]] || exit 0
-            podman exec --user "$(id -u)" "${BOX}" darling shutdown >/dev/null 2>&1 || true
+            if ! ours; then
+                read -rp "There's already a container called \"${BOX}\". Replace it? [y/N] " answer
+                [[ "${answer}" =~ ^[Yy] ]] || exit 0
+            fi
+            stop_darling
             podman rm --force "${BOX}" >/dev/null
         fi
         mkdir -p "${HOME}/.cache"
@@ -368,6 +381,11 @@ darling ACTION="shell":
             --volume "${HOME}:${HOME}" --env "HOME=${HOME}" --workdir "${HOME}" \
             --volume /tmp/.X11-unix:/tmp/.X11-unix --env "DISPLAY=${DISPLAY:-:0}" \
             "${image}" sleep infinity >/dev/null
+    }
+    rpm_box() {
+        echo "Getting Fedora ${REL_FEDORA} for the container..."
+        create_box "registry.fedoraproject.org/fedora:${REL_FEDORA}" \
+            --label "${RPM_LABEL}=1" --label "${FEDORA_LABEL}=${REL_FEDORA}"
     }
 
     add_entry() {
@@ -382,6 +400,66 @@ darling ACTION="shell":
             echo "Categories=System;TerminalEmulator;"
             echo "Keywords=mac;macOS;darwin;darling;"
         } > "${ENTRY}"
+    }
+
+    # The latest release: sets REL_TAG, REL_FEDORA (from Darling-Fedora<N>.tar.gz),
+    # REL_SHA (GitHub's SHA-256 of that file) and REL_URL
+    latest_release() {
+        local json
+        REL_TAG="" REL_FEDORA="" REL_SHA="" REL_URL=""
+        json="$(curl -fsSL -H "Accept: application/vnd.github+json" "${RELEASES}")" \
+            || { echo "Couldn't reach GitHub to find the latest Darling release. Check the internet connection."; exit 1; }
+        read -r REL_TAG REL_FEDORA REL_SHA REL_URL < <(python3 -I -c '
+    import json, re, sys
+    release = json.load(sys.stdin)
+    for asset in release.get("assets") or []:
+        m = re.fullmatch(r"Darling-Fedora(\d+)\.tar\.gz", asset.get("name") or "")
+        if m:
+            digest = asset.get("digest") or ""
+            print(release.get("tag_name") or "?", m.group(1),
+                  digest[len("sha256:"):] if digest.startswith("sha256:") else "-",
+                  asset["browser_download_url"])
+            break
+    ' <<<"${json}") || true
+        [ -n "${REL_URL}" ] || { echo "The latest Darling release has no Darling-Fedora<N>.tar.gz to install."; exit 1; }
+        [ "${REL_SHA}" != "-" ] || { echo "GitHub gives no checksum for Darling ${REL_TAG}'s download: not installing it."; exit 1; }
+    }
+
+    # Download the latest release (latest_release first), check it and pick
+    # its RPMs (into RPMS), before anything in the container is touched: a
+    # bad download leaves the Darling you have as it was
+    fetch_rpms() {
+        local rpm
+        RPMS=()
+        mkdir -p "${HOME}/.cache"
+        FETCHED="$(mktemp -d "${HOME}/.cache/firox-darling.XXXXXX")"    # (the container sees your home)
+        trap 'rm -rf "${FETCHED}"' EXIT
+        echo "Downloading Firox's Darling ${REL_TAG}..."
+        curl -fL --progress-bar -o "${FETCHED}/darling.tar.gz" "${REL_URL}"
+        echo "${REL_SHA}  ${FETCHED}/darling.tar.gz" | sha256sum -c --quiet - \
+            || { echo "The download doesn't match the release's checksum: not installing it."; exit 1; }
+        mkdir "${FETCHED}/rpms"
+        tar -xzf "${FETCHED}/darling.tar.gz" -C "${FETCHED}/rpms" --no-same-owner
+        # What the release's installDarling.sh installs: every RPM but
+        # darling-cli-devenv (it conflicts with darling-gui) and
+        # darling-macho-deps (a tool for building RPMs). Keep this in step
+        # with that script.
+        for rpm in "${FETCHED}"/rpms/darling-*.rpm; do
+            case "${rpm##*/}" in
+                darling-cli-devenv-[0-9]*|darling-macho-deps-[0-9]*) ;;
+                *) RPMS+=("${rpm}") ;;
+            esac
+        done
+        [ -e "${RPMS[0]:-}" ] || { echo "Darling ${REL_TAG}'s download has no RPMs in it."; exit 1; }
+    }
+
+    # Install what fetch_rpms picked in the container
+    install_rpms() {
+        echo "Installing it in its container (a few minutes)..."
+        stop_darling
+        # (llvm-libs: Darling's Metal support loads libLLVM-<version>.so by
+        # name, which the RPMs can't declare)
+        as_root dnf install -y -q "${RPMS[@]}" llvm-libs
     }
 
     # Get (or update) the source, build it and install it in the container.
@@ -421,8 +499,7 @@ darling ACTION="shell":
         step "Installing what the build needs (dnf)..."
         logged as_root bash "${src}/install-prereqs.sh"
         # (The ARM64 CPU core, BoxArm, and its Dynarmic JIT are built with
-        # Darling itself, from src/boxarm and its submodule: there's no
-        # separate Dynarmic step any more.)
+        # Darling itself, from src/boxarm and its submodule.)
 
         step "Configuring Darling..."
         logged as_you cmake -S "${src}" -B "${build}" \
@@ -431,64 +508,50 @@ darling ACTION="shell":
         step "Building Darling. This takes hours; to watch it: tail -f ${LOG}"
         logged as_you cmake --build "${build}" -j "$(nproc)"
         step "Installing Darling in its container..."
-        as_you darling shutdown >/dev/null 2>&1 || true
+        stop_darling
         logged as_root cmake --install "${build}"
         trap - ERR
     }
 
-    install_debs() {
-        local dir
-        dir="$(mktemp -d "${HOME}/.cache/firox-darling.XXXXXX")"    # (the container sees your home)
-        trap 'rm -rf "${dir}"' RETURN
-        echo "Downloading Darling ${VERSION#v} (about 115 MB)..."
-        curl -fL --progress-bar -o "${dir}/${ZIP}" "${URL}"
-        echo "${SHA256}  ${dir}/${ZIP}" | sha256sum -c --quiet - \
-            || { echo "The download doesn't match Darling's published checksum: not installing it."; exit 1; }
-        python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
-            "${dir}/${ZIP}" "${dir}/debs"
-        # (fuse: fusermount, which Darling's hdiutil needs to open .dmg files)
-        echo "Installing Darling in its container (a few minutes)..."
-        as_root env DEBIAN_FRONTEND=noninteractive \
-            sh -c 'apt-get update -qq && apt-get install -y -qq "$@" >/dev/null' sh "${dir}"/debs/*/*.deb fuse
+    ready() {
+        echo
+        echo "Darling is ready. Open Start -> macOS Terminal (Darling), or run: ujust darling"
+        echo "The first start sets up your macOS files in ~/.darling, which takes a minute."
+        echo "macOS apps with windows, Intel or ARM64: put them in ~/Applications and open Start -> macOS Apps (Darling)."
+        echo "To update it later: ujust darling update"
     }
 
     case "{{ ACTION }}" in
         install)
-            command -v podman >/dev/null || { echo "podman is missing, and Darling is set up with it."; exit 1; }
-            if [ "$(uname -m)" != x86_64 ]; then
-                echo "Darling needs a 64-bit Intel or AMD processor (this one is $(uname -m))."
-                exit 1
-            fi
-            if ours && from_source; then
+            check_host
+            if ours && from_rpms; then
+                echo "Darling is already installed. To update it: ujust darling update"
+                exit 0
+            elif ours && from_source; then
                 echo "Darling is already installed (built from source). To update it: ujust darling update"
-                echo "To use the prebuilt Darling instead: ujust darling remove, then ujust darling install"
-                exit 0
-            elif ours; then
-                echo "Darling is already installed. To reinstall it: ujust darling update"
+                echo "To use the released Darling instead: ujust darling remove, then ujust darling install"
                 exit 0
             fi
-            echo "Darling runs macOS programs. It's experimental: command-line programs work best,"
-            echo "and most apps with windows don't run yet. It needs about 900 MB."
+            latest_release
+            echo "Darling runs macOS programs, including ones made only for Apple Silicon (ARM64)."
+            echo "It's experimental: command-line programs work best, and many apps with windows don't run yet."
+            echo "This installs Firox's Darling ${REL_TAG}: about 1.5 GB, in a container of its own."
+            if ours; then
+                echo "It replaces the older Darling installed now (Ubuntu packages). Your macOS files in ~/.darling stay."
+            fi
             read -rp "Install it? [y/N] " answer
             [[ "${answer}" =~ ^[Yy] ]] || exit 0
-            echo "Getting Ubuntu 24.04 for the container..."
-            create_box "${IMAGE}"
-            install_debs
+            fetch_rpms
+            rpm_box
+            install_rpms
             add_entry
-            echo
-            echo "Darling is ready. Open Start -> macOS Terminal (Darling), or run: ujust darling"
-            echo "The first start sets up your macOS files in ~/.darling, which takes a minute."
-            echo "macOS apps with windows: put them in ~/Applications and open Start -> macOS Apps (Darling)."
+            ready
             ;;
         build)
-            command -v podman >/dev/null || { echo "podman is missing, and Darling is set up with it."; exit 1; }
-            if [ "$(uname -m)" != x86_64 ]; then
-                echo "Darling needs a 64-bit Intel or AMD processor (this one is $(uname -m))."
-                exit 1
-            fi
+            check_host
             if ! { ours && from_source; }; then
-                echo "This builds Firox's Darling from source: upstream Darling plus ARM64 support,"
-                echo "which runs Apple Silicon (ARM64-only) macOS apps through a JIT. It's experimental."
+                echo "This builds Firox's Darling from source, to try changes that aren't released yet"
+                echo "(ujust darling install gets the latest release in a few minutes instead)."
                 echo "It takes hours (most of it compiling), and about 40 GB in your home folder"
                 echo "(${WORK}). It replaces a Darling from ujust darling install."
                 free=$(df --output=avail -BG "${HOME}" | tail -n1 | tr -dc 0-9)
@@ -505,10 +568,7 @@ darling ACTION="shell":
             fi
             build_source
             add_entry
-            echo
-            echo "Darling is ready, with ARM64 support. Open Start -> macOS Terminal (Darling), or run: ujust darling"
-            echo "macOS apps with windows, Intel or ARM64: put them in ~/Applications and open Start -> macOS Apps (Darling)."
-            echo "To update it later: ujust darling update"
+            ready
             ;;
         shell)
             need_box
@@ -522,13 +582,32 @@ darling ACTION="shell":
                 echo "Darling is updated and rebuilt."
                 exit 0
             fi
-            podman exec --user "$(id -u)" "${BOX}" darling shutdown >/dev/null 2>&1 || true
-            install_debs
-            echo "Darling ${VERSION#v} is installed."
+            latest_release
+            new_box=""
+            if ! from_rpms; then
+                echo "This is the older Darling (Ubuntu packages). Firox's Darling ${REL_TAG} replaces it, with"
+                echo "ARM64 support: about 1.5 GB, in a new container. Your macOS files in ~/.darling stay."
+                read -rp "Switch to it? [y/N] " answer
+                [[ "${answer}" =~ ^[Yy] ]] || exit 0
+                new_box=1
+            elif [ "$(label "${FEDORA_LABEL}")" != "${REL_FEDORA}" ]; then
+                echo "Darling ${REL_TAG} is built for Fedora ${REL_FEDORA}; its container has Fedora $(label "${FEDORA_LABEL}")."
+                echo "It gets a new container (your macOS files in ~/.darling stay)."
+                new_box=1
+            else
+                case "$(installed_version)" in
+                    *"${REL_TAG}"*) echo "Darling is up to date (${REL_TAG})."; exit 0 ;;
+                esac
+            fi
+            fetch_rpms
+            [ -z "${new_box}" ] || rpm_box
+            install_rpms
+            add_entry
+            echo "Firox's Darling ${REL_TAG} is installed."
             ;;
         remove)
             if ours; then
-                podman exec --user "$(id -u)" "${BOX}" darling shutdown >/dev/null 2>&1 || true
+                stop_darling
                 podman rm --force "${BOX}" >/dev/null
             fi
             rm -f "${ENTRY}"
@@ -545,8 +624,13 @@ darling ACTION="shell":
         status)
             if ours && from_source; then
                 echo "Darling: built from source with ARM64 support (container \"${BOX}\", ${WORK}); macOS files: ~/.darling"
+            elif ours && from_rpms; then
+                have="$(installed_version)"
+                echo "Darling: Firox's Darling ${have:-(not finished installing: run ujust darling update)} (container \"${BOX}\", Fedora $(label "${FEDORA_LABEL}")); macOS files: ~/.darling"
+                echo "To update to the latest release: ujust darling update"
             elif ours; then
-                echo "Darling: installed (container \"${BOX}\", release ${VERSION#v}); macOS files: ~/.darling"
+                echo "Darling: the older Darling from Ubuntu packages (container \"${BOX}\"); macOS files: ~/.darling"
+                echo "ujust darling update switches to Firox's Darling, with ARM64 support"
             else
                 echo "Darling: not installed (ujust darling install)"
             fi
