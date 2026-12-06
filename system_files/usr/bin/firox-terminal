@@ -1037,7 +1037,7 @@ class Terminal(Gtk.ApplicationWindow):
         dlg = Gtk.AboutDialog(transient_for=self, modal=True, program_name="Firox Terminal",
                               logo_icon_name="utilities-terminal",
                               comments="The Firox Linux Command Prompt: tabs and saved SSH connections.",
-                              website="https://kurodenkou.github.io/firox/", website_label="Firox Linux",
+                              website="https://firoxlinux.com/", website_label="Firox Linux",
                               license_type=Gtk.License.GPL_3_0)
         esc_closes(dlg)
         dlg.run()
