@@ -773,7 +773,7 @@ def _headers(provider, key):
     h = {"Authorization": f"Bearer {key}"}
     if provider == "openrouter":
         # (OpenRouter's optional app attribution: names Firox, not the user)
-        h.update({"HTTP-Referer": "https://kurodenkou.github.io/firox/", "X-Title": "Firox Rune"})
+        h.update({"HTTP-Referer": "https://firoxlinux.com/", "X-Title": "Firox Rune"})
     return h
 
 
