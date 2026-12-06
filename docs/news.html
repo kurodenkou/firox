@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>News · Firox Linux</title>
+<meta name="description" content="News from the Firox Linux project: what's new in the desktop and in Firox's Darling, for running macOS apps.">
+<meta property="og:title" content="News · Firox Linux">
+<meta property="og:description" content="News from the Firox Linux project: what's new in the desktop and in Firox's Darling, for running macOS apps.">
+<link rel="icon" href="assets/firox-mascot-icon.png" type="image/png">
+<link rel="apple-touch-icon" href="assets/firox-mascot-icon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-header">
+    <div class="wrap">
+        <a class="brand" href="index.html"><img src="assets/firox-mascot-icon.png" alt=""><span>firox</span> Linux</a>
+        <nav class="nav" aria-label="Site">
+        <a href="index.html">Home</a>
+        <a href="news.html" aria-current="page">News</a>
+        <a href="looks.html">Looks</a>
+        <a href="features.html">Features</a>
+        <a href="policy.html">Policy</a>
+        <a href="install.html">Install</a>
+        <a href="guide.html">Guide</a>
+        <a href="darling.html">Darling</a>
+        <a href="rune.html">Rune</a>
+        <a href="ai.html">AI use</a>
+        <a href="https://github.com/kurodenkou/firox">GitHub</a>
+        </nav>
+    </div>
+</header>
+<section class="hero page-hero">
+    <div class="wrap">
+        <h1>News</h1>
+        <p class="lead">What's new in Firox Linux, and what's being worked on.</p>
+    </div>
+</section>
+<main>
+<div class="wrap">
+
+<article class="post" id="2026-12-06">
+<p class="post-date"><time datetime="2026-12-06">6 December 2026</time></p>
+<h2>A busy few weeks: a better desktop, and macOS apps with Firox's Darling</h2>
+
+<p>This is the first post on the Firox news page. Here's a look back at what has changed over the last few weeks. Some of it is general work on the Firox desktop. A lot of it is <b>Firox-Darling</b>, Firox's own build of Darling for running macOS apps.</p>
+
+<h3>The Firox desktop</h3>
+<ul>
+    <li><b>Meet Rune.</b> Firox has a mascot, a fox-dragon called Rune. He's on the boot screen, the Start button, the Start menu and the default wallpaper, and can sit on your desktop as an animated companion. If you give him an API key for Claude, OpenRouter, OpenAI or Gemini, he can answer questions about Firox. <a href="rune.html">His story →</a></li>
+    <li><b>One installer for every computer.</b> A single installer ISO now works on every computer, and first-time setup finishes the job. Setup now shows download size, speed and time left. It also explains why Wi-Fi finds no networks, and several errors at the end of setup are fixed.</li>
+    <li><b>System Preparation, Powerwash and first-time setup.</b> These work like Windows' Sysprep (including audit mode) and a Chromebook's Powerwash. They get a computer ready to be imaged, handed over, or reset to new.</li>
+    <li><b>Firox Stream.</b> It now streams to web browsers as well as to other Firox computers, and pairs with your SSH keys instead of a PIN. It picks the sharpest video format everyone can play (AV1, then H.265, then H.264), and its picture quality can be changed while streaming.</li>
+    <li><b>AutoPlay.</b> Choose what happens when a drive, phone, camera or music player is plugged in, including copying new photos and videos into Pictures.</li>
+    <li><b>New Settings tools.</b>
+        <ul>
+            <li>Printers and Faxes: add a printer, print a test page, see what's printing, and scan.</li>
+            <li>Ease of Access: Narrator, Magnifier, the on-screen keyboard, high contrast and text size.</li>
+            <li>Access Work or School: join with an enrollment file, no terminal needed.</li>
+            <li>The Sound Troubleshooter now covers USB audio and SOF laptops, not just Realtek.</li>
+        </ul>
+    </li>
+    <li><b>Smaller fixes.</b>
+        <ul>
+            <li>Copy and paste now paste exactly what was copied.</li>
+            <li>Explorer shows copy progress by size, with a Details log.</li>
+            <li>The Fish Tank screen saver no longer locks up when the monitors turn off, and screen savers pause during full-screen windows.</li>
+        </ul>
+    </li>
+</ul>
+
+<h3>Firox-Darling: macOS apps on Firox</h3>
+<p><a href="https://www.darlinghq.org/">Darling</a> runs macOS programs on Linux by providing macOS's system libraries. Firox now has <a href="https://github.com/kurodenkou/firox-darling-clean">its own build of it</a>, and most of the recent work has gone there.</p>
+<ul>
+    <li><b>Apps made only for Apple Silicon.</b> Firox's Darling can run ARM64 (Apple Silicon) apps on ordinary Intel and AMD computers, by translating them as they run. That covers Mac apps that no longer ship an Intel version. Keyboard input and shutting down cleanly now work for these apps too.</li>
+    <li><b>Easy to install.</b> Releases are built as RPM packages. <code>ujust darling install</code> installs the latest one in a container of its own, and <code>ujust darling update</code> keeps it current. If you want to try unreleased changes, <code>ujust darling build</code> builds it from source.</li>
+    <li><b>macOS Apps.</b> A new Firox app lists the Mac apps in <code>~/Applications</code> and opens them with Darling. It can install apps from a <code>.dmg</code> disk image (just double-click one) and add them to the Start menu.</li>
+    <li><b>Getting real apps to start.</b> Much of the work is filling in the parts of macOS that apps expect to find. That includes:
+        <ul>
+            <li>web views built on WebKitGTK</li>
+            <li>Tcl, Quick Look, Disk Arbitration and Swift's availability checks</li>
+            <li>many fixes to Darling's AppKit: controls, menus, views, colors, document types and titlebar accessories</li>
+            <li>fixes deeper down, in event queues and index sets</li>
+        </ul>
+        These came from working through Hex Fiend, Transmission, VLC, Sublime Text and Orion.</li>
+    <li><b>Better diagnostics.</b> A debug mode for the launcher, startup tracing, and a "doctor" that checks a Darling prefix. Together they make it much easier to see why an app didn't start.</li>
+</ul>
+<p><b>Where it stands:</b> it's still experimental.</p>
+<ul>
+    <li>Sublime Text launches and is somewhat usable.</li>
+    <li>Hex Fiend, VLC and Transmission now get as far as their windows, but aren't usable yet.</li>
+    <li>Keka and Orion don't launch yet.</li>
+</ul>
+<p>See the <a href="darling.html#compatibility">app compatibility list</a> and screenshots on the <a href="darling.html">Darling page</a>.</p>
+
+<h3>What's next</h3>
+<p>The next steps for Firox-Darling are to turn "launches" into "usable":</p>
+<ul>
+    <li>reading the modern interface files (nibs) that newer apps use</li>
+    <li>fixing a hang when Transmission reads the keychain</li>
+    <li>better font coverage</li>
+    <li>testing these apps from start to finish on real installs</li>
+</ul>
+<p>On the desktop side, bug reports keep driving the work, so if something's wrong, <a href="https://github.com/kurodenkou/firox/issues">please report it</a>.</p>
+</article>
+
+</div>
+</main>
+<footer class="site-footer">
+    <div class="wrap">
+        <span>Firox Linux, built on <a href="https://universal-blue.org/">Universal Blue</a> (Fedora Atomic). Themes, icons, wallpapers and the Start menu are original work; no Microsoft assets are used. Firox is written almost entirely by AI: <a href="ai.html">how AI was used</a>.</span>
+        <span><a href="https://github.com/kurodenkou/firox">Source on GitHub</a> · <a href="https://github.com/kurodenkou/firox/issues">Report a problem</a></span>
+    </div>
+</footer>
+<script src="assets/site.js"></script>
+</body>
+</html>
