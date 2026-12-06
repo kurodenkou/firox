@@ -210,3 +210,5 @@ tbody tr.group th { background: var(--surface-2); font-size: 0.95em; letter-spac
     .compat .kind { display: none; }
     .compat .status { white-space: normal; padding: 2px 8px; font-size: 0.82em; }
 }
+.shots.pair { grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 700px) { .shots.pair { grid-template-columns: 1fr; } }
