@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Darling · Firox Linux</title>
+<meta name="description" content="Run macOS programs on Firox with Darling: how to install it, how to open apps, and which apps work so far.">
+<meta property="og:title" content="Darling · Firox Linux">
+<meta property="og:description" content="Run macOS programs on Firox with Darling: how to install it, how to open apps, and which apps work so far.">
+<link rel="icon" href="assets/firox-mascot-icon.png" type="image/png">
+<link rel="apple-touch-icon" href="assets/firox-mascot-icon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-header">
+    <div class="wrap">
+        <a class="brand" href="index.html"><img src="assets/firox-mascot-icon.png" alt=""><span>firox</span> Linux</a>
+        <nav class="nav" aria-label="Site">
+        <a href="index.html">Home</a>
+        <a href="looks.html">Looks</a>
+        <a href="features.html">Features</a>
+        <a href="policy.html">Policy</a>
+        <a href="install.html">Install</a>
+        <a href="guide.html">Guide</a>
+        <a href="darling.html" aria-current="page">Darling</a>
+        <a href="rune.html">Rune</a>
+        <a href="ai.html">AI use</a>
+        <a href="https://github.com/kurodenkou/firox">GitHub</a>
+        </nav>
+    </div>
+</header>
+<section class="hero page-hero">
+    <div class="wrap">
+        <h1>macOS apps with Darling</h1>
+        <p class="lead">Firox can run some macOS programs with <a href="https://www.darlinghq.org/">Darling</a>, a free reimplementation of macOS's system libraries. It's experimental: command-line programs work best, and most apps with windows don't run properly yet.</p>
+    </div>
+</section>
+<main>
+<div class="wrap">
+
+<ul class="toc">
+    <li><a href="#compatibility">App compatibility</a></li>
+    <li><a href="#install">Installing Darling</a></li>
+    <li><a href="#apps">Opening apps</a></li>
+    <li><a href="#about">Firox's Darling</a></li>
+</ul>
+
+<h2 id="compatibility">App compatibility</h2>
+<p>How some well-known Mac apps do on Firox's Darling, as of December 2026. <b>Launches</b> means the app starts and shows its window; <b>usable</b> means you can do real work in it.</p>
+<div class="table-wrap">
+<table class="compat">
+    <thead><tr><th>App</th><th class="kind">What it is</th><th>Launches</th><th>Usable</th></tr></thead>
+    <tbody>
+        <tr><th scope="row">Hex Fiend</th><td class="kind">Hex editor</td><td><span class="status good">Launches</span></td><td><span class="status bad">Not usable</span></td></tr>
+        <tr><th scope="row">VLC</th><td class="kind">Media player</td><td><span class="status good">Launches</span></td><td><span class="status bad">Not usable</span></td></tr>
+        <tr><th scope="row">Transmission</th><td class="kind">BitTorrent client</td><td><span class="status good">Launches</span></td><td><span class="status bad">Not usable</span></td></tr>
+        <tr><th scope="row">Keka</th><td class="kind">File archiver</td><td><span class="status bad">Doesn't launch</span></td><td><span class="status bad">Not usable</span></td></tr>
+        <tr><th scope="row">Orion</th><td class="kind">Web browser</td><td><span class="status bad">Doesn't launch</span></td><td><span class="status bad">Not usable</span></td></tr>
+        <tr><th scope="row">Sublime Text</th><td class="kind">Text editor</td><td><span class="status good">Launches</span></td><td><span class="status partial">Somewhat usable</span></td></tr>
+    </tbody>
+</table>
+</div>
+<p>Tried an app that isn't here? <a href="https://github.com/kurodenkou/firox/issues">Tell us how it went</a>.</p>
+
+<h2 id="install">Installing Darling</h2>
+<p>Darling isn't installed by default. To install the latest release of Firox's Darling, open a terminal and run:</p>
+<div class="code"><pre><code>ujust darling install</code></pre></div>
+<p>It goes in a Fedora container of its own (about 1.5 GB) and adds <b>macOS Terminal (Darling)</b> to the Start menu. Your macOS files are kept in <code>~/.darling</code>.</p>
+<ul>
+    <li><code>ujust darling update</code> moves it to the newest release.</li>
+    <li><code>ujust darling remove</code> takes it out again, keeping <code>~/.darling</code>.</li>
+    <li><code>ujust darling build</code> builds it from source instead, to try changes that aren't released yet (it takes hours and about 40 GB).</li>
+</ul>
+
+<h2 id="apps">Opening apps</h2>
+<p><b>macOS Apps (Darling)</b> in the Start menu (<code>firox-darling</code>) opens the <code>.app</code> folders in <code>~/Applications</code> and can add them to the Start menu. To copy an app out of a disk image, double-click the <code>.dmg</code>, or run:</p>
+<div class="code"><pre><code>firox-darling install App.dmg</code></pre></div>
+
+<h2 id="about">Firox's Darling</h2>
+<p>Firox uses <a href="https://github.com/kurodenkou/firox-darling-clean">its own build of Darling</a>: upstream Darling plus support for apps made only for Apple Silicon (ARM64), and fixes aimed at apps such as those above. It's released as RPMs on <a href="https://github.com/kurodenkou/firox-darling-clean/releases">its releases page</a>, which is what <code>ujust darling install</code> uses.</p>
+
+</div>
+</main>
+<footer class="site-footer">
+    <div class="wrap">
+        <span>Firox Linux, built on <a href="https://universal-blue.org/">Universal Blue</a> (Fedora Atomic). Themes, icons, wallpapers and the Start menu are original work; no Microsoft assets are used. Firox is written almost entirely by AI: <a href="ai.html">how AI was used</a>.</span>
+        <span><a href="https://github.com/kurodenkou/firox">Source on GitHub</a> · <a href="https://github.com/kurodenkou/firox/issues">Report a problem</a></span>
+    </div>
+</footer>
+<script src="assets/site.js"></script>
+</body>
+</html>
