@@ -55,6 +55,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
+import firox_files
 import firox_mounts  # noqa: E402
 
 HOME = os.path.expanduser("~")
@@ -145,37 +146,6 @@ ICONS = None
 
 
 # ------------------------------------------------------------- clipboard --
-
-def clipboard_set(uris, cut):
-    payload = ("cut" if cut else "copy") + "\n" + "\n".join(uris)
-    try:
-        p = subprocess.Popen(["wl-copy", "--type", "x-special/gnome-copied-files"], stdin=subprocess.PIPE,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        p.communicate(payload.encode(), timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-def clipboard_get():
-    try:
-        types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True,
-                               timeout=3).stdout.split()
-    except (OSError, subprocess.SubprocessError):
-        return None, []
-    for t in ("x-special/gnome-copied-files", "text/uri-list"):
-        if t in types:
-            try:
-                text = subprocess.run(["wl-paste", "--no-newline", "--type", t], capture_output=True,
-                                      text=True, timeout=3).stdout
-            except (OSError, subprocess.SubprocessError):
-                return None, []
-            lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-            action = "copy"
-            if t.startswith("x-special") and lines and lines[0] in ("copy", "cut"):
-                action = lines.pop(0)
-            return action, [ln for ln in lines if "://" in ln]
-    return None, []
-
 
 def copy_text(text):
     try:
@@ -884,7 +854,7 @@ class Explorer(Gtk.ApplicationWindow):
         handle.add(box)
         # middle-click closes; files dropped on a tab go into its folder
         handle.connect("button-press-event", lambda _w, ev: ev.button == 2 and (self.close_tab(tab) or True))
-        handle.drag_dest_set(Gtk.DestDefaults.ALL, [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+        handle.drag_dest_set(Gtk.DestDefaults.ALL, firox_files.drag_targets(),
                              Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
         handle.connect("drag-data-received", lambda _w, ctx, _x, _y, data, _i, t: self.drop_on_tab(tab, ctx, data, t))
         handle.show_all()
@@ -961,7 +931,7 @@ class Explorer(Gtk.ApplicationWindow):
             self.update_status()
 
     def drop_on_tab(self, tab, ctx, data, time_):
-        uris = [u for u in (data.get_uris() or []) if u]
+        uris = firox_files.dropped_files(data)
         if not uris or tab.current is None or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
             Gtk.drag_finish(ctx, False, False, time_)
             return
@@ -1862,11 +1832,13 @@ class Explorer(Gtk.ApplicationWindow):
     def copy(self, cut):
         uris = [r[C_URI] for r in self.selected_rows()]
         if uris:
-            clipboard_set(uris, cut)
+            if not firox_files.clipboard_set(uris, cut):
+                error_box(self, "Couldn't copy", "The clipboard is unavailable.")
+                return
             self.cut_uris = set(uris) if cut else set()
 
     def paste(self, folder=None):
-        action, uris = clipboard_get()
+        action, uris = firox_files.clipboard_get()
         if uris:
             self.transfer(uris, folder, move=action == "cut")
             if action == "cut":
@@ -2116,7 +2088,7 @@ class Explorer(Gtk.ApplicationWindow):
     def fill_edit(self, menu):
         rows = self.selected_rows() if self.current is not None else []
         trash = self.in_trash()
-        _action, uris = clipboard_get() if not trash else (None, [])
+        _action, uris = firox_files.clipboard_get() if not trash else (None, [])
         self.menu_item(menu, "Cu_t", lambda: self.copy(True), bool(rows) and not trash, accel="<Control>x")
         self.menu_item(menu, "_Copy", lambda: self.copy(False), bool(rows) and not trash, accel="<Control>c")
         self.menu_item(menu, "_Paste", self.paste, bool(uris), accel="<Control>v")
@@ -2562,7 +2534,7 @@ class Explorer(Gtk.ApplicationWindow):
             if in_trash:
                 self.menu_item(menu, "_Empty Recycle Bin", self.empty_trash)
             else:
-                _action, uris = clipboard_get()
+                _action, uris = firox_files.clipboard_get()
                 self.menu_item(menu, "_Paste", self.paste if uris else None)
                 self.menu_item(menu, "New _Folder…", self.new_folder)
                 menu.append(Gtk.SeparatorMenuItem())
@@ -2670,19 +2642,18 @@ class Explorer(Gtk.ApplicationWindow):
 
     # ---- drag and drop
     def setup_dnd(self, view):
-        targets = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]
         actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE
-        view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, targets, actions)
-        view.enable_model_drag_dest(targets, actions)
+        view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, firox_files.drag_targets(source=True), actions)
+        view.enable_model_drag_dest(firox_files.drag_targets(), actions)
         view.connect("drag-data-get", self.on_drag_get)
         view.connect("drag-data-received", self.on_drop)
 
     def on_drag_get(self, _view, _ctx, data, _info, _time):
-        data.set_uris([r[C_URI] for r in self.selected_rows()])
+        firox_files.drag_data(data, [r[C_URI] for r in self.selected_rows()])
 
     def on_drop(self, view, ctx, x, y, data, _info, time_):
         view.stop_emission_by_name("drag-data-received")   # not a row reorder
-        uris = [u for u in (data.get_uris() or []) if u]
+        uris = firox_files.dropped_files(data)
         if not uris or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
             Gtk.drag_finish(ctx, False, False, time_)
             return
