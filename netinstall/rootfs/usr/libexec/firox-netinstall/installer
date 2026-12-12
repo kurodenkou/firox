@@ -315,44 +315,43 @@ def contents(path):
     return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
-def describe(d):
-    return f"{d['model']}, {human(d['size'])} ({d['path']}{', USB' if d['external'] else ''})"
+def describe(d, serial=False):
+    sn = f", serial {d['serial'].strip()}" if serial and (d.get("serial") or "").strip() else ""
+    return f"{d['model']}, {human(d['size'])} ({d['path']}{', USB' if d['external'] else ''}{sn})"
 
 
 def pick_disk_auto(setting):
-    """The disk the settings mean, or None if it isn't certain (then we ask)."""
+    """The disk the settings mean, or (None, why) if it isn't certain (then we ask)."""
     all_disks = disks()
     if setting and setting != "auto":
         real = os.path.realpath(setting)
         for d in all_disks:
             if os.path.realpath(d["path"]) == real:
                 if d["size"] < MIN_DISK:
-                    say(f"{describe(d)} is too small for Firox (it needs {human(MIN_DISK)}).")
-                    return None
-                return d
-        say(f"The disk in the settings ({setting}) isn't in this computer.")
-        return None
+                    return None, f"The disk in the settings, {describe(d)}, is too small for Firox."
+                return d, ""
+        return None, f"The disk in the settings ({setting}) isn't in this computer."
     candidates = [d for d in all_disks if not d["external"] and d["size"] >= MIN_DISK]
     if len(candidates) == 1:
-        return candidates[0]
+        return candidates[0], ""
     if not candidates:
-        say("This computer has no internal disk big enough for Firox.")
-    else:
-        say(f"This computer has {len(candidates)} internal disks, so the installer won't pick one by itself.")
-    return None
+        return None, "This computer has no internal disk big enough for Firox."
+    return None, f"This computer has {len(candidates)} internal disks, so the installer won't pick one by itself."
 
 
-def ask_disk():
+def ask_disk(note=""):
     while True:
         all_disks = disks()
-        items = [(d["path"], f"{describe(d)}{'  - too small' if d['size'] < MIN_DISK else ''}") for d in all_disks]
+        models = [(d["model"], d["size"]) for d in all_disks]
+        items = [(d["path"], describe(d, serial=models.count((d["model"], d["size"])) > 1)
+                  + ("  - too small" if d["size"] < MIN_DISK else "")) for d in all_disks]
         if not items:
             if yesno("No disk to install on was found.\n\nConnect one, then choose Look again.",
                      yes="Look again", no="Back"):
                 continue
             raise Cancelled()
-        path = menu("Which disk should Firox go on?\n\nEverything on it will be erased.", items,
-                    ok="Choose", height=20)
+        path = menu((note + "\n\n" if note else "") + "Which disk should Firox go on?\n\n"
+                    "Everything on it will be erased.", items, ok="Choose", height=20)
         d = next(x for x in all_disks if x["path"] == path)
         if d["size"] < MIN_DISK:
             msgbox(f"{describe(d)} is too small for Firox: it needs at least {human(MIN_DISK)}.")
@@ -585,11 +584,11 @@ def automatic(settings):
         network_screen(settings)         # asks (Cancelled: back to the menu)
     image = image_for(inst.get("image", "auto"))
     say(f"Edition: {image}")
-    d = pick_disk_auto(inst.get("disk", "auto"))
+    d, why = pick_disk_auto(inst.get("disk", "auto"))
     if d is None:
-        time.sleep(4)
+        say(why)
         while True:
-            d = ask_disk()
+            d = ask_disk(why)
             if confirm_erase(d):
                 break
         clear()

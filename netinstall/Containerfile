@@ -49,12 +49,14 @@ RUN set -euo pipefail; \
         newest="$(ls -1 "${base}"-[0-9]*.ucode* | sed -E 's/.*-([0-9]+)\.ucode.*/\1 &/' | sort -n | tail -1 | cut -d' ' -f2)"; \
         [ "${f}" = "${newest}" ] || rm -f "${f}"; \
     done; cd /; \
-    rm -rf /usr/bin/dnf* /usr/lib64/libdnf5* /usr/bin/grub2-* /usr/sbin/grub2-* /usr/bin/eapol_test; \
+    rm -rf /usr/bin/dnf* /usr/lib64/libdnf5* /usr/bin/grub2-* /usr/sbin/grub2-* /usr/bin/eapol_test \
+        /usr/lib/sysimage/rpm /usr/share/misc/magic* /usr/share/hwdata/usb.ids /usr/share/hwdata/oui.txt \
+        /usr/share/hwdata/iab.txt "/usr/lib/modules/${kver}/System.map" "/usr/lib/modules/${kver}/symvers"*; \
     rm -rf /usr/lib64/python3*/{test,idlelib,tkinter,ensurepip,pydoc_data,lib2to3,turtledemo,__phello__} \
         /usr/share/doc /usr/share/man /usr/share/info /usr/share/licenses /usr/share/grub \
         /var/cache/* /var/log/* /var/lib/dnf; \
     find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} +; \
-    cp "/usr/lib/modules/${kver}/vmlinuz" /vmlinuz
+    mv "/usr/lib/modules/${kver}/vmlinuz" /vmlinuz
 
 COPY rootfs/ /
 # bootc, run from here rather than from inside the image it installs, reads
