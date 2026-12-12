@@ -1,7 +1,7 @@
 # Firox network installer
 
-A small installer (a USB image of a few hundred MB, instead of an ISO of
-several GB) that downloads Firox while it installs. It's a tiny Fedora
+A small installer (a USB image of about 390 MB, instead of an ISO of
+several GB) that downloads Firox (about 3 GB) while it installs. It's a tiny Fedora
 system that runs entirely from memory, gets online, and puts the published
 image on the disk with `bootc install to-disk`, then hands over to Firox's
 first-time setup as the Anaconda ISO does.

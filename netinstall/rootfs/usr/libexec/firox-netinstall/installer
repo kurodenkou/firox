@@ -296,12 +296,29 @@ def disks():
     return out
 
 
+def partitions(path):
+    """A disk's partitions as lsblk sees them (dicts with path, size, fstype, label,
+    partlabel), or None if lsblk failed. (lsblk's JSON is a tree only when NAME is one
+    of its columns, so this flattens whatever it gets.)"""
+    run(["udevadm", "settle", "--timeout=10"], check=False)
+    p = run(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL", path], check=False)
+    try:
+        todo = list(json.loads(p.stdout)["blockdevices"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    parts = []
+    while todo:
+        d = todo.pop(0)
+        todo[:0] = d.get("children") or []
+        if d.get("type") == "part":
+            parts.append(d)
+    return parts
+
+
 def contents(path):
     """What's on a disk, in words: 'Windows (NTFS, 476 GB), EFI system partition (FAT, 100 MB)'."""
-    p = run(["lsblk", "-J", "-b", "-o", "PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL", path], check=False)
-    try:
-        parts = json.loads(p.stdout or "{}")["blockdevices"][0].get("children") or []
-    except (ValueError, KeyError, IndexError):
+    parts = partitions(path)
+    if parts is None:
         return "can't tell"
     if not parts:
         return "nothing (empty)"
@@ -410,9 +427,13 @@ def install(image, d):
 
 def finish(d):
     """Leave the flag for first-time setup, labelled for SELinux, and a copy of the log."""
-    p = run(["lsblk", "-J", "-o", "PATH,FSTYPE", d["path"]])
-    parts = json.loads(p.stdout)["blockdevices"][0].get("children") or []
-    root = next((c["path"] for c in parts if c.get("fstype") in ("btrfs", "xfs", "ext4")), None)
+    root = None
+    for c in partitions(d["path"]) or []:
+        # (blkid -p reads the partition itself, in case udev hasn't caught up)
+        fs = c.get("fstype") or run(["blkid", "-p", "-o", "value", "-s", "TYPE", c["path"]], check=False).stdout.strip()
+        if fs in ("btrfs", "xfs", "ext4"):
+            root = c["path"]
+            break
     if not root:
         raise RuntimeError("Couldn't find the new system's partition.")
     os.makedirs(TARGET, exist_ok=True)
