@@ -1,0 +1,1040 @@
+#!/usr/bin/env python3
+"""Run Rune's skinned GLB in a GTK 3 window on the Firox desktop."""
+import argparse
+import ctypes
+import json
+import math
+from pathlib import Path
+import signal
+import struct
+import sys
+import time
+
+# Fedora supplies these as python3-gobject, python3-numpy and python3-pyopengl.
+try:
+    import cairo
+    import gi
+    import numpy as np
+    from OpenGL import GL
+    from OpenGL.GL.shaders import compileProgram, compileShader
+except ImportError as exc:
+    sys.exit(f"Rune: missing runtime dependency: {exc}")
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell as Layer
+except (ImportError, ValueError):
+    Layer = None
+
+WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+DTYPES = {5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
+
+KEY_DIRECTION = np.array([-.58,.81,1.0])
+SELF_SHADOW_SIZE = 1024
+
+SKINNING = """
+layout(location=0) in vec3 position;
+layout(location=2) in vec4 joints;
+layout(location=3) in vec4 weights;
+uniform mat4 bones[48];
+mat4 skinMatrix() {
+    ivec4 j = ivec4(joints);
+    return weights.x*bones[j.x] + weights.y*bones[j.y]
+         + weights.z*bones[j.z] + weights.w*bones[j.w];
+}
+"""
+
+DEPTH_VERTEX = """#version 330 core
+""" + SKINNING + """
+uniform mat4 lightProjection;
+void main() {
+    gl_Position = lightProjection * skinMatrix() * vec4(position, 1.0);
+}
+"""
+
+DEPTH_FRAGMENT = """#version 330 core
+void main() {}
+"""
+
+VERTEX = """#version 330 core
+""" + SKINNING + """
+layout(location=1) in vec3 normal;
+layout(location=4) in vec3 color;
+layout(location=5) in vec3 emission;
+layout(location=6) in float roughness;
+layout(location=7) in vec2 texcoord;
+layout(location=8) in vec4 tangent;
+layout(location=9) in float mapLayer;
+layout(location=10) in float mapStrength;
+layout(location=11) in float membraneWeight;
+layout(location=12) in vec4 optics;
+layout(location=13) in vec2 flameAttributes;
+uniform mat4 camera;
+out vec3 surfaceNormal;
+out vec3 surfacePosition;
+out vec3 base;
+out vec3 glow;
+out float surfaceRoughness;
+out vec2 uv;
+out vec4 surfaceTangent;
+flat out int normalLayer;
+out float normalStrength;
+out float membrane;
+out vec4 opticalParameters;
+out vec2 flameSurface;
+void main() {
+    mat4 skin = skinMatrix();
+    vec4 world = skin * vec4(position, 1.0);
+    gl_Position = camera * world;
+    surfacePosition = world.xyz;
+    surfaceNormal = mat3(skin) * normal;
+    base = color;
+    glow = emission;
+    surfaceRoughness = roughness;
+    uv = texcoord;
+    surfaceTangent = vec4(mat3(skin) * tangent.xyz, tangent.w);
+    normalLayer = int(mapLayer);
+    normalStrength = mapStrength;
+    membrane = membraneWeight;
+    opticalParameters = optics;
+    flameSurface = flameAttributes;
+}
+"""
+FRAGMENT = """#version 330 core
+in vec3 surfaceNormal;
+in vec3 surfacePosition;
+in vec3 base;
+in vec3 glow;
+in float surfaceRoughness;
+in vec2 uv;
+in vec4 surfaceTangent;
+flat in int normalLayer;
+in float normalStrength;
+in float membrane;
+in vec4 opticalParameters;
+in vec2 flameSurface;
+uniform float flameTime;
+uniform vec3 viewDirection;
+uniform sampler2DArray normalMaps;
+uniform vec4 firelight;
+uniform mat4 lightProjection;
+uniform sampler2DShadow keyDepth;
+out vec4 pixel;
+
+float keyVisibility(vec3 position, float geometricFacing) {
+    vec4 lightSpace = lightProjection * vec4(position, 1.0);
+    vec3 address = 0.5 * (lightSpace.xyz / lightSpace.w + 1.0);
+    float bias = mix(0.00125, 0.00039, clamp(geometricFacing, 0.0, 1.0));
+    address.z -= bias;
+    vec2 texel = 1.35 / vec2(textureSize(keyDepth, 0));
+    float visible = 0.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            visible += texture(keyDepth, address + vec3(vec2(i, j)*texel, 0.0));
+        }
+    }
+    return visible / 9.0;
+}
+float studioSpecular(vec3 N, vec3 V, vec3 L, float rough, float f0) {
+    vec3 H = normalize(V+L);
+    float nv = max(0.001, dot(N,V));
+    float nl = max(0.001, dot(N,L));
+    float nh = max(0.0, dot(N,H));
+    float vh = max(0.0, dot(V,H));
+    // A minimum angular light size keeps the desktop highlight stable during motion.
+    float alpha = max(0.0625, rough*rough);
+    float a2 = alpha*alpha;
+    float denominator = nh*nh*(a2-1.0)+1.0;
+    float distribution = a2/(3.141593*denominator*denominator);
+    float visibility = 0.5 / (nl*sqrt(nv*nv*(1.0-a2)+a2) + nv*sqrt(nl*nl*(1.0-a2)+a2));
+    float fresnel = f0 + (1.0-f0)*pow(1.0-vh,5.0);
+    return min(0.95, distribution*visibility*fresnel*nl) * smoothstep(0.0,0.08,dot(N,L));
+}
+
+void main() {
+    vec3 N = normalize(surfaceNormal);
+    vec3 VIEW = viewDirection;
+    if (flameSurface.x > 0.0) {
+        if (!gl_FrontFacing) discard;
+        float facing = max(0.0,dot(N,VIEW));
+        float phase = 25.0*surfacePosition.y + 9.0*surfacePosition.x - 16.0*flameTime;
+        float ripple = 0.91 + 0.065*sin(phase) + 0.025*sin(phase*2.13);
+        float softness = smoothstep(0.02,0.86,facing);
+        float alpha = flameSurface.y*(0.24+0.76*softness)*ripple;
+        vec3 energy = base*(0.88+0.62*softness)*ripple + glow*(0.48+0.4*softness);
+        vec3 color = pow(clamp(energy,0.0,1.0),vec3(1.0/2.2));
+        pixel = vec4(color*alpha,alpha);
+        return;
+    }
+    float ambientVisibility = 1.0;
+    float roughness = surfaceRoughness;
+    if (normalLayer >= 0) {
+        vec3 T = normalize(surfaceTangent.xyz - N*dot(N, surfaceTangent.xyz));
+        vec3 B = cross(N, T)*surfaceTangent.w;
+        vec4 mapped = texture(normalMaps, vec3(uv, float(normalLayer)));
+        ambientVisibility = mix(0.27,1.0,mapped.b);
+        roughness = mapped.a;
+        vec2 slope = mapped.rg*2.0 - 1.0;
+        vec3 detail = vec3(slope,sqrt(max(0.001,1.0-dot(slope,slope))));
+        detail.xy *= normalStrength;
+        N = normalize(mat3(T, B, N)*detail);
+    }
+    N *= gl_FrontFacing ? 1.0 : -1.0;
+    const vec3 KEY = normalize(vec3(-0.58, 0.81, 1.0));
+    const vec3 FILL = normalize(vec3(0.8, 0.3, 0.1));
+    const vec3 RIM = normalize(vec3(0.16, 0.62, -1.0));
+    vec3 geometricNormal = normalize(surfaceNormal) * (gl_FrontFacing ? 1.0 : -1.0);
+    float occludedKey = mix(0.40, 1.0, keyVisibility(surfacePosition, dot(geometricNormal, KEY)));
+    float key = max(0.0, dot(N, KEY)) * occludedKey;
+    float fill = max(0.0, dot(N, FILL));
+    float rim = max(0.0, dot(N, RIM));
+    float throughWing = max(0.0, dot(-N, RIM));
+    float scattered = membrane * (0.10 + 0.95*pow(throughWing, 1.4));
+    float grazing = pow(1.0 - max(0.0, dot(N, VIEW)), 2.1);
+    float specular = studioSpecular(N,VIEW,KEY,roughness,opticalParameters.x);
+    float clearcoat = opticalParameters.z*studioSpecular(N,VIEW,KEY,opticalParameters.w,0.04);
+    float velvet = opticalParameters.y*ambientVisibility*grazing*(0.30+0.70*rim);
+    vec3 lighting = ambientVisibility * (vec3(0.37, 0.39, 0.44) + fill*vec3(0.11, 0.16, 0.24))
+                  + key*vec3(0.61, 0.53, 0.42) + rim*vec3(0.13, 0.27, 0.5);
+    vec3 color = base * lighting + (specular+clearcoat)*occludedKey*vec3(0.76,0.65,0.53)
+               + rim * grazing * vec3(0.014, 0.032, 0.068) + glow;
+    color += velvet*vec3(0.12,0.18,0.29)*(vec3(0.74)+base*0.26);
+    color += base * vec3(0.92, 0.44, 0.14) * scattered;
+    vec3 toFire = firelight.xyz - surfacePosition;
+    float d2 = dot(toFire, toFire);
+    float facingFire = max(0.0, dot(N, toFire * inversesqrt(max(d2, 0.0001))));
+    float pool = 1.0 - smoothstep(0.36, 1.12, d2);
+    vec3 warmth = vec3(1.0, 0.32, 0.07);
+    color += base * warmth * facingFire * firelight.w * pool / (0.24 + 4.0*d2);
+    color += warmth * facingFire * firelight.w * pool * 0.025;
+    vec3 excess = max(vec3(0.0), color - 0.8);
+    color = min(color, 0.8) + excess / (1.0 + 4.0*excess);
+    pixel = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0/2.2)), 1.0);
+}
+"""
+
+SHADOW_VERTEX = """#version 330 core
+uniform mat4 camera;
+out vec2 ground;
+void main() {
+    vec2 coords = vec2((gl_VertexID & 1) * 2 - 1, (gl_VertexID >> 1) * 2 - 1);
+    ground = coords * vec2(1.46, 1.26) + vec2(0.08, 0.23);
+    gl_Position = camera * vec4(ground.x, 0.044, ground.y, 1.0);
+}
+"""
+
+SHADOW_FRAGMENT = """#version 330 core
+in vec2 ground;
+out vec4 pixel;
+float contact(vec2 center, vec2 width) {
+    vec2 separation = (ground - center) / width;
+    float squared = dot(separation, separation);
+    return exp(-2.2 * squared) * (1.0 - smoothstep(0.7, 1.36, squared));
+}
+void main() {
+    float cloud = contact(vec2(0.03, 0.06), vec2(1.23, 1.09));
+    float feet = contact(vec2(0.33, 0.67), vec2(0.33, 0.31));
+    feet += 0.43 * contact(vec2(-0.33, 0.67), vec2(0.33, 0.31));
+    feet += contact(vec2(0.01, 0.07), vec2(0.61, 0.28));
+    float tail = contact(vec2(0.92, -0.20), vec2(0.50, 0.28));
+    float alpha = 0.19 * cloud + 0.16 * feet + 0.12 * tail;
+    pixel = vec4(vec3(0.012, 0.018, 0.029) * alpha, alpha);
+}
+"""
+
+EMBER_VERTEX = """#version 330 core
+layout(location=0) in vec4 positionAndOpacity;
+layout(location=1) in vec2 diameterAndHeat;
+uniform mat4 camera;
+uniform float pixelScale;
+out float opacity;
+out float heat;
+void main() {
+    gl_Position = camera * vec4(positionAndOpacity.xyz, 1.0);
+    gl_PointSize = max(1.0, diameterAndHeat.x * pixelScale);
+    opacity = positionAndOpacity.w;
+    heat = diameterAndHeat.y;
+}
+"""
+
+EMBER_FRAGMENT = """#version 330 core
+in float opacity;
+in float heat;
+out vec4 pixel;
+void main() {
+    float radius = length(gl_PointCoord * 2.0 - 1.0);
+    float halo = exp(-6.7 * radius * radius) * (1.0 - smoothstep(0.72, 1.0, radius));
+    float core = 1.0 - smoothstep(0.16, 0.40, radius);
+    vec3 edge = mix(vec3(1.0, 0.35, 0.09), vec3(0.57, 0.78, 1.0), heat);
+    float a = opacity * (0.24 * halo + 0.76 * core);
+    vec3 color = mix(edge, vec3(1.0, 0.90, 0.65), core * 0.9);
+    pixel = vec4(color * a, a);
+}
+"""
+
+def ease(value):
+    t = min(1.0,max(0.0,value))
+    return t*t*(3.0-2.0*t)
+
+def interpolate(path, left, right, fraction):
+    left = np.asarray(left)
+    right = np.asarray(right)
+    if path == "rotation" and left @ right < 0:
+        right = -right
+    return (1-fraction)*left+fraction*right
+
+def ember_stream(source, elapsed):
+    # Fixed per-particle phases keep the effect stable when animation is paused.
+    seeds=np.arange(12,dtype="f4")
+    speed=.57+.09*np.sin(seeds*1.83)
+    age=(elapsed*speed+seeds/12)%1
+    spread=np.sin(seeds*2.47)
+    height=.14+.63*age
+    x=source[0]+.039*spread+.26*age*spread+.048*np.sin(seeds+age*9)*age
+    y=source[1]+height
+    z=source[2]+.16*age*np.cos(seeds*1.53)
+    fade=np.minimum(1,age/.14)*np.maximum(0,1-age)**1.2
+    fade*=.65+.31*np.cos(elapsed*9+seeds)**2
+    diameter=(.061+.045*np.sin(seeds*1.095)**2)*(1-.47*age)
+    heat=(seeds%5==0).astype("f4")*.92
+    return np.ascontiguousarray(np.column_stack((x,y,z,fade,diameter,heat)),dtype="f4")
+
+def quaternion_product(a,b):
+    xyz = a[3]*b[:3]+b[3]*a[:3]+np.cross(a[:3],b[:3])
+    return np.array([*xyz,a[3]*b[3]-a[:3] @ b[:3]])
+
+def orientation(q):
+    x, y, z, w = q / np.linalg.norm(q)
+    return np.array([
+        [1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y)],
+        [2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x)],
+        [2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)],
+    ])
+
+def local_matrix(node):
+    if "matrix" in node:
+        return np.array(node["matrix"], dtype="f4").reshape(4,4).T
+    matrix = np.eye(4, dtype="f4")
+    matrix[:3,:3] = orientation(np.asarray(node.get("rotation", [0,0,0,1]))) * node.get("scale", [1,1,1])
+    matrix[:3,3] = node.get("translation", [0,0,0])
+    return matrix
+
+def unit(vector):
+    return vector / np.linalg.norm(vector)
+
+def orthographic_view(eye,target,span,far):
+    forward = unit(target-eye)
+    right = unit(np.cross(forward,[0,1,0]))
+    up = np.cross(right,forward)
+    view = np.eye(4)
+    view[:3,:3] = [right,up,-forward]
+    view[:3,3] = -view[:3,:3] @ eye
+    projection = np.diag([2/span,2/span,-2/far,1.0])
+    projection[2,3] = -1
+    return projection @ view
+
+def camera_at(turntable_time=None):
+    # The desktop hero view stays fixed. The preview rotates its eye around the rig.
+    eye = np.array([4.25,3.52,7.8])
+    center = np.array([.02,1.55,0])
+    if turntable_time is not None:
+        angle = math.tau*(turntable_time%12)/12
+        cosine,sine = math.cos(angle),math.sin(angle)
+        offset = eye-center
+        eye = center+np.array([cosine*offset[0]+sine*offset[2],offset[1],
+                               cosine*offset[2]-sine*offset[0]])
+    direction = unit(eye-center)
+    projection = orthographic_view(eye,center,4.56,40)
+    return np.ascontiguousarray(projection.T,dtype="f4"),direction
+
+def key_projection():
+    center = np.array([0,1.58,0])
+    return orthographic_view(center+unit(KEY_DIRECTION)*6,center,4.85,12)
+
+
+class RuneModel:
+    """Load the single-skin GLB emitted by build_rune.py."""
+    def __init__(self, path):
+        data = path.read_bytes()
+        magic, version, total, size, kind = struct.unpack_from("<4sIII4s",data)
+        if (magic,version,total,kind) != (b"glTF",2,len(data),b"JSON"):
+            raise ValueError("Expected Rune's GLB 2.0 model")
+        self.doc = json.loads(data[20:20+size])
+        self.binary = memoryview(data)[28+size:]
+        self.nodes = self.doc["nodes"]
+        self.skin = self.doc["skins"][0]
+        self.joints = self.skin["joints"]
+        if len(self.doc["skins"]) != 1 or len(self.joints)>48:
+            raise ValueError("Expected one skeleton with up to 48 joints")
+        self.bind = self.read(self.skin["inverseBindMatrices"]).reshape(-1,4,4).transpose(0,2,1)
+        self.flame_joint = next((i for i,j in enumerate(self.joints) if self.nodes[j].get("name")=="Flame"),None)
+        if self.flame_joint is not None:
+            rest = np.linalg.inv(self.bind[self.flame_joint])[:,3]
+            self.flame_light = rest + np.array([.12,.20,-.05,0],dtype="f4")
+        self.parents = {child:i for i,node in enumerate(self.nodes) for child in node.get("children",[])}
+        joint_index = {node:i for i,node in enumerate(self.joints)}
+        self.gaze_targets = {}
+        for joint in self.joints:
+            name = self.nodes[joint].get("name","")
+            if name in ("Head","Iris.L","Iris.R") and self.parents.get(joint) in joint_index:
+                parent = joint_index[self.parents[joint]]
+                self.gaze_targets[name] = (joint,self.bind[parent,:3,:3])
+        self.clips = {}
+        for animation in self.doc["animations"]:
+            channels = []
+            for channel in animation["channels"]:
+                target = channel["target"]
+                sampler = animation["samplers"][channel["sampler"]]
+                channels.append((target["node"],target["path"], self.read(sampler["input"]).ravel(),
+                                 self.read(sampler["output"]),sampler.get("interpolation")=="STEP"))
+            start = min(float(t[0]) for _,_,t,_,_ in channels)
+            normalized = [(node,path,t-start,v,step) for node,path,t,v,step in channels]
+            duration = max(float(t[-1]) for _,_,t,_,_ in normalized)
+            self.clips[animation["name"]] = duration, normalized
+        vertices, triangles, flame_triangles = [], [], {}
+        self.normal_maps = {}
+        offset = 0
+        for node in self.nodes:
+            if "mesh" not in node:
+                continue
+            if node.get("skin") != 0:
+                raise ValueError("Expected skinned geometry")
+            for primitive in self.doc["meshes"][node["mesh"]]["primitives"]:
+                attrs = primitive["attributes"]
+                arrays = [self.read(attrs[attr]) for attr in
+                          ("POSITION","NORMAL","JOINTS_0","WEIGHTS_0")]
+                weights = arrays[-1]
+                arrays[-1] = weights / weights.sum(axis=1, keepdims=True)
+                mat = self.doc["materials"][primitive["material"]]
+                count = len(arrays[0])
+                pbr = mat.get("pbrMetallicRoughness",{})
+                base = pbr.get("baseColorFactor",[1,1,1,1])[:3]
+                roughness = pbr.get("roughnessFactor",1)
+                extensions = mat.get("extensions",{})
+                extension = extensions.get("KHR_materials_emissive_strength",{})
+                glow = np.asarray(mat.get("emissiveFactor",[0,0,0])) * extension.get("emissiveStrength",1)
+                colors = np.tile(np.asarray(base,dtype="f4"),(count,1))
+                alpha = np.full(count,pbr.get("baseColorFactor",[1,1,1,1])[3],dtype="f4")
+                if "COLOR_0" in attrs:
+                    painted = self.read(attrs["COLOR_0"])
+                    colors *= painted[:,:3]
+                    if painted.shape[1]==4:
+                        alpha *= painted[:,3]
+                normal_map = mat.get("normalTexture")
+                if normal_map is None:
+                    uv = np.zeros((count,2),dtype="f4")
+                    tangent = np.zeros((count,4),dtype="f4")
+                    layer,strength = -1,0
+                else:
+                    uv = self.read(attrs[f"TEXCOORD_{normal_map.get('texCoord',0)}"])
+                    tangent = self.read(attrs["TANGENT"])
+                    layer = self.surface_texture(normal_map,mat.get("occlusionTexture"),
+                                                 pbr.get("metallicRoughnessTexture"),roughness)
+                    strength = normal_map.get("scale",1)
+                surface = mat.get("extras",{})
+                membrane = surface.get("runeMembrane",0)
+                flame = surface.get("runeFlame",0)
+                ior = extensions.get("KHR_materials_ior",{}).get("ior",1.5)
+                specular = extensions.get("KHR_materials_specular",{}).get("specularFactor",1)
+                sheen = extensions.get("KHR_materials_sheen",{}).get("sheenColorFactor",[0,0,0])
+                coat = extensions.get("KHR_materials_clearcoat",{})
+                optics = (((ior-1)/(ior+1))**2*specular, np.mean(sheen),
+                          coat.get("clearcoatFactor",0),coat.get("clearcoatRoughnessFactor",0))
+                vertices.append(np.column_stack([
+                    *arrays,colors,np.tile(glow,(count,1)),np.full(count,roughness),
+                    uv,tangent,np.full(count,layer),np.full(count,strength),np.full(count,membrane),
+                    np.tile(optics,(count,1)),np.full(count,flame),alpha,
+                ]))
+                face_indices = self.read(primitive["indices"]).ravel().astype("u4")+offset
+                if flame:
+                    flame_triangles.setdefault(flame,[]).append(face_indices)
+                else:
+                    triangles.append(face_indices)
+                offset += count
+        self.vertices = np.ascontiguousarray(np.vstack(vertices),dtype="f4")
+        self.opaque_count = sum(mesh.size for mesh in triangles)
+        for layer in sorted(flame_triangles):
+            triangles.extend(flame_triangles[layer])
+        self.indices = np.ascontiguousarray(np.concatenate(triangles),dtype="u4")
+
+    def surface_texture(self,normal,occlusion,roughness,factor):
+        uv = normal.get("texCoord",0)
+        for source in (occlusion,roughness):
+            if source is not None and source.get("texCoord",0)!=uv:
+                raise ValueError("Normal, contact and roughness maps must share UVs")
+        normal_id = self.doc["textures"][normal["index"]]["source"]
+        occlusion_id = None if occlusion is None else self.doc["textures"][occlusion["index"]]["source"]
+        roughness_id = None if roughness is None else self.doc["textures"][roughness["index"]]["source"]
+        amount = 0 if occlusion is None else occlusion.get("strength",1)
+        key = (normal_id,occlusion_id,amount,roughness_id,factor)
+        if key not in self.normal_maps:
+            slopes = self.read_image(normal_id)[:,:,:2]
+            ambient = np.full(slopes.shape[:2],255,dtype="u1")
+            rough = np.full(slopes.shape[:2],round(255*factor),dtype="u1")
+            if occlusion_id is not None:
+                sampled = self.read_image(occlusion_id)
+                ambient = np.rint(255*(1-amount)+amount*sampled[:,:,0]).astype("u1")
+            if roughness_id is not None:
+                packed = sampled if roughness_id==occlusion_id else self.read_image(roughness_id)
+                rough = np.rint(factor*packed[:,:,1]).astype("u1")
+            self.normal_maps[key] = np.dstack((slopes,ambient,rough))
+        return list(self.normal_maps).index(key)
+
+    def read_image(self, index):
+        image = self.doc["images"][index]
+        view = self.doc["bufferViews"][image["bufferView"]]
+        start = view.get("byteOffset",0)
+        loader = GdkPixbuf.PixbufLoader.new()
+        loader.write(bytes(self.binary[start:start+view["byteLength"]]))
+        loader.close()
+        pixbuf = loader.get_pixbuf()
+        height,width = pixbuf.get_height(),pixbuf.get_width()
+        channels = pixbuf.get_n_channels()
+        stride = pixbuf.get_rowstride()
+        pixels = np.ndarray((height,width,channels),dtype="u1",buffer=pixbuf.get_pixels(),
+                            strides=(stride,channels,1))
+        return np.ascontiguousarray(pixels[:,:,:3])
+
+    def read(self, index):
+        ac = self.doc["accessors"][index]
+        view = self.doc["bufferViews"][ac["bufferView"]]
+        dtype = np.dtype(DTYPES[ac["componentType"]])
+        width = WIDTHS[ac["type"]]
+        values = np.ndarray((ac["count"],width),dtype=dtype,buffer=self.binary,
+                          offset=view.get("byteOffset",0)+ac.get("byteOffset",0),
+                          strides=(view.get("byteStride",width*dtype.itemsize),dtype.itemsize))
+        if ac.get("normalized",False):
+            return values.astype("f4")/np.iinfo(dtype).max
+        return values
+
+    def sample_clip(self, name, elapsed):
+        duration, channels = self.clips[name]
+        elapsed %= duration
+        nodes = [node.copy() for node in self.nodes]
+        for number,path,times,values,step in channels:
+            hi = int(np.searchsorted(times,elapsed,side="right"))
+            if hi==0 or hi==len(times) or step:
+                value = values[max(0,hi-1)]
+            else:
+                a,b = values[hi-1], values[hi]
+                weight = (elapsed-times[hi-1])/(times[hi]-times[hi-1])
+                value = interpolate(path,a,b,weight)
+            nodes[number][path] = value
+        return nodes
+
+    def pose(self,name,elapsed):
+        return self.skin_matrices(self.sample_clip(name,elapsed))
+
+    def desktop_pose(self,idle_time,greeting_time,action="Greeting",gaze=None):
+        idle = self.sample_clip("Idle",idle_time)
+        weight = 0.0
+        if greeting_time is not None:
+            length = self.clips[action][0]
+            weight = ease(greeting_time/.22)*ease((length-greeting_time)/.38)
+        if weight>0:
+            response = self.sample_clip(action,greeting_time)
+            for before,after in zip(idle,response):
+                for path,default in (("translation",[0,0,0]),("rotation",[0,0,0,1]),("scale",[1,1,1])):
+                    if path in before or path in after:
+                        before[path] = interpolate(path,before.get(path,default),after.get(path,default),weight)
+        if gaze is not None:
+            self.apply_gaze(idle,gaze*(1-weight))
+        return self.skin_matrices(idle)
+
+    def apply_gaze(self,nodes,gaze):
+        horizontal,vertical = gaze
+        if "Head" in self.gaze_targets:
+            index,basis = self.gaze_targets["Head"]
+            axis = basis @ np.array([-.062*vertical,.105*horizontal,0.0])
+            angle = np.linalg.norm(axis)
+            if angle>1e-6:
+                delta = np.array([*(axis*np.sin(angle/2)/angle),np.cos(angle/2)])
+                neutral = np.asarray(nodes[index].get("rotation",[0,0,0,1]))
+                nodes[index]["rotation"] = quaternion_product(delta,neutral)
+        offset = np.array([.012*horizontal,.009*vertical,0])
+        for name in ("Iris.L","Iris.R"):
+            if name in self.gaze_targets:
+                joint,basis = self.gaze_targets[name]
+                translation = np.asarray(nodes[joint].get("translation",[0,0,0]))
+                nodes[joint]["translation"] = translation + basis @ offset
+
+    def skin_matrices(self,nodes):
+        world = {}
+        def transform(i):
+            if i not in world:
+                local = local_matrix(nodes[i])
+                world[i] = transform(self.parents[i]) @ local if i in self.parents else local
+            return world[i]
+        return np.asarray([transform(i) for i in self.joints]) @ self.bind
+
+class RuneWindow(Gtk.Window):
+    def __init__(self, model, args):
+        super().__init__(title="Rune 3D")
+        self.model, self.args = model, args
+        self.start = time.monotonic()
+        self.action_start = None
+        self.action = "Greeting"
+        self.paused = args.still
+        self.paused_at = self.start
+        self.failure = None
+        self.rendered = 0
+        self.program = None
+        self.ember_program = None
+        self.shadow_program = None
+        self.depth_program = None
+        self.key_texture = None
+        self.key_buffer = None
+        self.key_matrix = np.ascontiguousarray(key_projection().T,dtype="f4")
+        self.normal_texture = None
+        self.supersample_target = None
+        self.supersample_size = None
+        self.set_resizable(False)
+        self.set_default_size(args.size,args.size)
+        self.turntable = getattr(args,"turntable",False)
+        self.gaze = np.zeros(2)
+        self.gaze_target = np.zeros(2)
+        self.last_gaze_time = 0.0
+        neutral_camera,_ = camera_at()
+        face = neutral_camera.T @ np.array([0,2.15,.98,1])
+        self.face_anchor = np.array([.5+.5*face[0]/face[3],.5-.5*face[1]/face[3]])
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.layered = not args.window and Layer is not None and Layer.is_supported()
+        if self.layered:
+            self.set_decorated(False)
+            self.set_accept_focus(False)
+            Layer.init_for_window(self)
+            Layer.set_namespace(self,"firox-rune-3d")
+            Layer.set_layer(self,Layer.Layer.TOP if args.above else Layer.Layer.BOTTOM)
+            Layer.set_keyboard_mode(self,Layer.KeyboardMode.NONE)
+            Layer.set_exclusive_zone(self,0)
+            vertical,horizontal=args.corner.split("-")
+            for edge,margin in ((vertical,args.margin),(horizontal,8)):
+                side=getattr(Layer.Edge,edge.upper())
+                Layer.set_anchor(self,side,True)
+                Layer.set_margin(self,side,margin)
+        elif not args.window:
+            print("Rune: layer shell unavailable. Opening a regular preview window.",file=sys.stderr)
+        if args.click_through and self.layered:
+            self.connect("realize",lambda win: win.get_window().input_shape_combine_region(cairo.Region(),0,0))
+        self.area = Gtk.GLArea()
+        self.area.set_required_version(3,3)
+        self.area.set_use_es(False)
+        self.area.set_has_alpha(True)
+        self.area.set_has_depth_buffer(True)
+        self.area.set_auto_render(False)
+        self.area.connect("realize",self.initialize)
+        self.area.connect("render",self.render)
+        self.area.connect("unrealize",self.release_gl)
+        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.area.connect("button-press-event",self.press)
+        if not self.turntable and not args.click_through:
+            self.area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK
+                                 | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+            self.area.connect("motion-notify-event",self.follow_pointer)
+            self.area.connect("enter-notify-event",self.follow_pointer)
+            self.area.connect("leave-notify-event",self.relax_gaze)
+        self.add(self.area)
+        self.connect("destroy",self.close)
+        self.timer = GLib.timeout_add(41,self.tick)
+
+    def initialize(self, area):
+        area.make_current()
+        try:
+            if area.get_error():
+                raise RuntimeError(area.get_error().message)
+            self.program=compileProgram(compileShader(VERTEX,GL.GL_VERTEX_SHADER),
+                                        compileShader(FRAGMENT,GL.GL_FRAGMENT_SHADER))
+            self.vao=GL.glGenVertexArrays(1)
+            self.buffers=GL.glGenBuffers(2)
+            GL.glBindVertexArray(self.vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER,self.buffers[0])
+            GL.glBufferData(GL.GL_ARRAY_BUFFER,self.model.vertices,GL.GL_STATIC_DRAW)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER,self.buffers[1])
+            GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER,self.model.indices,GL.GL_STATIC_DRAW)
+            offset=0
+            for loc,size in enumerate((3,3,4,4,3,3,1,2,4,1,1,1,4,2)):
+                GL.glEnableVertexAttribArray(loc)
+                GL.glVertexAttribPointer(loc,size,GL.GL_FLOAT,False,self.model.vertices.strides[0],ctypes.c_void_p(offset))
+                offset+=size*4
+            self.camera=GL.glGetUniformLocation(self.program,"camera")
+            self.view_direction=GL.glGetUniformLocation(self.program,"viewDirection")
+            self.bones=GL.glGetUniformLocation(self.program,"bones[0]")
+            self.firelight=GL.glGetUniformLocation(self.program,"firelight")
+            self.flame_time=GL.glGetUniformLocation(self.program,"flameTime")
+            self.upload_normal_maps()
+            GL.glUseProgram(self.program)
+            GL.glUniform1i(GL.glGetUniformLocation(self.program,"normalMaps"),0)
+            GL.glUniform1i(GL.glGetUniformLocation(self.program,"keyDepth"),1)
+            GL.glUniformMatrix4fv(GL.glGetUniformLocation(self.program,"lightProjection"),1,
+                                  GL.GL_FALSE,self.key_matrix)
+            self.initialize_key_depth()
+            self.shadow_program=compileProgram(compileShader(SHADOW_VERTEX,GL.GL_VERTEX_SHADER),
+                                               compileShader(SHADOW_FRAGMENT,GL.GL_FRAGMENT_SHADER))
+            self.shadow_camera=GL.glGetUniformLocation(self.shadow_program,"camera")
+            if self.model.flame_joint is not None:
+                self.initialize_embers()
+        except Exception as exc:
+            self.report_failure(exc)
+
+    def initialize_key_depth(self):
+        self.depth_program=compileProgram(compileShader(DEPTH_VERTEX,GL.GL_VERTEX_SHADER),
+                                          compileShader(DEPTH_FRAGMENT,GL.GL_FRAGMENT_SHADER))
+        self.depth_bones=GL.glGetUniformLocation(self.depth_program,"bones[0]")
+        GL.glUseProgram(self.depth_program)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(self.depth_program,"lightProjection"),1,
+                              GL.GL_FALSE,self.key_matrix)
+        self.key_texture=GL.glGenTextures(1)
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D,self.key_texture)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D,0,GL.GL_DEPTH_COMPONENT24,SELF_SHADOW_SIZE,SELF_SHADOW_SIZE,
+                        0,GL.GL_DEPTH_COMPONENT,GL.GL_FLOAT,None)
+        for key,value in (
+            (GL.GL_TEXTURE_MIN_FILTER,GL.GL_LINEAR),(GL.GL_TEXTURE_MAG_FILTER,GL.GL_LINEAR),
+            (GL.GL_TEXTURE_WRAP_S,GL.GL_CLAMP_TO_BORDER),(GL.GL_TEXTURE_WRAP_T,GL.GL_CLAMP_TO_BORDER),
+            (GL.GL_TEXTURE_COMPARE_MODE,GL.GL_COMPARE_REF_TO_TEXTURE),(GL.GL_TEXTURE_COMPARE_FUNC,GL.GL_LEQUAL),
+        ):
+            GL.glTexParameteri(GL.GL_TEXTURE_2D,key,value)
+        GL.glTexParameterfv(GL.GL_TEXTURE_2D,GL.GL_TEXTURE_BORDER_COLOR,[1,1,1,1])
+
+        self.key_buffer=GL.glGenFramebuffers(1)
+        draw=int(GL.glGetIntegerv(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+        read=int(GL.glGetIntegerv(GL.GL_READ_FRAMEBUFFER_BINDING))
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,self.key_buffer)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER,GL.GL_DEPTH_ATTACHMENT,
+                                  GL.GL_TEXTURE_2D,self.key_texture,0)
+        GL.glDrawBuffer(GL.GL_NONE)
+        GL.glReadBuffer(GL.GL_NONE)
+        status=GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER)
+        GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER,draw)
+        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER,read)
+        if status!=GL.GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError("Could not allocate Rune's self-shadow depth map")
+
+    def draw_key_depth(self,pose,width,height):
+        previous=int(GL.glGetIntegerv(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+        GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER,self.key_buffer)
+        GL.glViewport(0,0,SELF_SHADOW_SIZE,SELF_SHADOW_SIZE)
+        GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
+        GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glPolygonOffset(1.7,2.0)
+        GL.glUseProgram(self.depth_program)
+        GL.glUniformMatrix4fv(self.depth_bones,len(pose),GL.GL_FALSE,pose)
+        GL.glBindVertexArray(self.vao)
+        GL.glDrawElements(GL.GL_TRIANGLES,self.model.opaque_count,GL.GL_UNSIGNED_INT,None)
+        GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER,previous)
+        GL.glViewport(0,0,width,height)
+
+    def draw_contact_shadow(self,camera):
+        GL.glUseProgram(self.shadow_program)
+        GL.glUniformMatrix4fv(self.shadow_camera,1,GL.GL_FALSE,camera)
+        GL.glBindVertexArray(self.vao)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_ONE,GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(False)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
+        GL.glDepthMask(True)
+        GL.glDisable(GL.GL_BLEND)
+
+    def initialize_embers(self):
+        self.ember_program=compileProgram(compileShader(EMBER_VERTEX,GL.GL_VERTEX_SHADER),
+                                          compileShader(EMBER_FRAGMENT,GL.GL_FRAGMENT_SHADER))
+        self.ember_vao=GL.glGenVertexArrays(1)
+        self.ember_buffer=GL.glGenBuffers(1)
+        GL.glBindVertexArray(self.ember_vao)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER,self.ember_buffer)
+        for location,size,offset in ((0,4,0),(1,2,16)):
+            GL.glEnableVertexAttribArray(location)
+            GL.glVertexAttribPointer(location,size,GL.GL_FLOAT,False,24,ctypes.c_void_p(offset))
+        self.ember_camera=GL.glGetUniformLocation(self.ember_program,"camera")
+        self.ember_scale=GL.glGetUniformLocation(self.ember_program,"pixelScale")
+
+    def draw_embers(self,source,elapsed,camera,height):
+        particles=ember_stream(source,elapsed)
+        GL.glUseProgram(self.ember_program)
+        GL.glUniformMatrix4fv(self.ember_camera,1,GL.GL_FALSE,camera)
+        GL.glUniform1f(self.ember_scale,height/4.56)
+        GL.glBindVertexArray(self.ember_vao)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER,self.ember_buffer)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER,particles,GL.GL_STREAM_DRAW)
+        GL.glEnable(GL.GL_PROGRAM_POINT_SIZE)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_ONE,GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(False)
+        GL.glDrawArrays(GL.GL_POINTS,0,len(particles))
+        GL.glDepthMask(True)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glDisable(GL.GL_PROGRAM_POINT_SIZE)
+
+    def upload_normal_maps(self):
+        if not self.model.normal_maps:
+            return
+        layers = len(self.model.normal_maps)
+        height = max(m.shape[0] for m in self.model.normal_maps.values())
+        width = max(m.shape[1] for m in self.model.normal_maps.values())
+        maps = np.empty((layers,height,width,4),dtype="u1")
+        for index,texture in enumerate(self.model.normal_maps.values()):
+            rows = np.arange(height)*texture.shape[0]//height
+            cols = np.arange(width)*texture.shape[1]//width
+            maps[index] = texture[rows[:,None],cols]
+        self.normal_texture = GL.glGenTextures(1)
+        target = GL.GL_TEXTURE_2D_ARRAY
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(target,self.normal_texture)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT,1)
+        GL.glTexImage3D(target,0,GL.GL_RGBA8,width,height,layers,0,GL.GL_RGBA,GL.GL_UNSIGNED_BYTE,maps)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT,4)
+        GL.glTexParameteri(target,GL.GL_TEXTURE_MIN_FILTER,GL.GL_LINEAR_MIPMAP_LINEAR)
+        GL.glTexParameteri(target,GL.GL_TEXTURE_MAG_FILTER,GL.GL_LINEAR)
+        GL.glTexParameteri(target,GL.GL_TEXTURE_WRAP_S,GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(target,GL.GL_TEXTURE_WRAP_T,GL.GL_CLAMP_TO_EDGE)
+        GL.glGenerateMipmap(target)
+
+    def report_failure(self, exc):
+        self.failure=exc
+        print(f"Rune: {exc}",file=sys.stderr)
+        GLib.idle_add(self.destroy)
+
+    def render(self, area, _context):
+        if self.failure:
+            return False
+        try:
+            self.draw(area)
+        except Exception as exc:
+            self.report_failure(exc)
+        return True
+
+    def bind_supersample_target(self, width, height):
+        if self.supersample_target is None:
+            self.supersample_target = GL.glGenFramebuffers(1)
+            self.supersample_buffers = GL.glGenRenderbuffers(2)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,self.supersample_target)
+        if self.supersample_size == (width,height):
+            return
+        for buffer, format_, attachment in zip(
+            self.supersample_buffers,
+            (GL.GL_RGBA8,GL.GL_DEPTH_COMPONENT24),
+            (GL.GL_COLOR_ATTACHMENT0,GL.GL_DEPTH_ATTACHMENT),
+        ):
+            GL.glBindRenderbuffer(GL.GL_RENDERBUFFER,buffer)
+            GL.glRenderbufferStorage(GL.GL_RENDERBUFFER,format_,width,height)
+            GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER,attachment,GL.GL_RENDERBUFFER,buffer)
+        GL.glBindRenderbuffer(GL.GL_RENDERBUFFER,0)
+        if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError("Could not create the high-resolution framebuffer. Try --supersample 1.")
+        self.supersample_size = (width,height)
+
+    def draw(self, area):
+        scale=area.get_scale_factor()
+        width = area.get_allocated_width()*scale
+        height = area.get_allocated_height()*scale
+        supersample = self.args.supersample
+        render_width,render_height = width*supersample,height*supersample
+        if supersample > 1:
+            gtk_draw = int(GL.glGetIntegerv(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+            gtk_read = int(GL.glGetIntegerv(GL.GL_READ_FRAMEBUFFER_BINDING))
+            self.bind_supersample_target(render_width,render_height)
+        GL.glViewport(0,0,render_width,render_height)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_CULL_FACE)
+        GL.glClearColor(0,0,0,0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+        motion_time=self.animation_time()
+        response_time=None
+        if self.action_start is not None:
+            response_time=motion_time-self.action_start
+            if response_time>=self.model.clips[self.action][0]:
+                self.action_start=None
+                response_time=None
+        elapsed=0 if self.paused else max(0,min(.20,motion_time-self.last_gaze_time))
+        self.last_gaze_time=motion_time
+        self.gaze += (self.gaze_target-self.gaze)*(1-math.exp(-elapsed*9))
+        gaze=self.gaze if np.any(np.abs(self.gaze)>1e-5) else None
+        pose=self.model.desktop_pose(motion_time,response_time,self.action,gaze)
+        camera,direction=camera_at(motion_time if self.turntable else None)
+        skin=np.ascontiguousarray(pose.transpose(0,2,1),dtype="f4")
+        self.draw_key_depth(skin,render_width,render_height)
+        self.draw_contact_shadow(camera)
+        GL.glUseProgram(self.program)
+        if self.normal_texture is not None:
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D_ARRAY,self.normal_texture)
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D,self.key_texture)
+        GL.glUniformMatrix4fv(self.camera,1,GL.GL_FALSE,camera)
+        GL.glUniform3f(self.view_direction,*direction)
+        GL.glUniformMatrix4fv(self.bones,len(pose),GL.GL_FALSE,skin)
+        if self.model.flame_joint is not None:
+            position = pose[self.model.flame_joint] @ self.model.flame_light
+            intensity = 1.38 + .15*np.sin(13*motion_time) + .08*np.sin(31*motion_time)
+            GL.glUniform4f(self.firelight,*position[:3],intensity)
+        GL.glBindVertexArray(self.vao)
+        GL.glDrawElements(GL.GL_TRIANGLES,self.model.opaque_count,GL.GL_UNSIGNED_INT,None)
+        count=self.model.indices.size-self.model.opaque_count
+        if count:
+            GL.glUniform1f(self.flame_time,motion_time)
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_ONE,GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glDepthMask(False)
+            GL.glDrawElements(GL.GL_TRIANGLES,count,GL.GL_UNSIGNED_INT,
+                              ctypes.c_void_p(self.model.opaque_count*4))
+            GL.glDepthMask(True)
+            GL.glDisable(GL.GL_BLEND)
+        if self.ember_program is not None:
+            self.draw_embers(position[:3],motion_time,camera,render_height)
+        if supersample > 1:
+            GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER,gtk_draw)
+            GL.glBlitFramebuffer(0,0,render_width,render_height,0,0,width,height,
+                                 GL.GL_COLOR_BUFFER_BIT,GL.GL_LINEAR)
+            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER,gtk_read)
+            GL.glViewport(0,0,width,height)
+        self.rendered += 1
+
+    def follow_pointer(self,area,event):
+        x,y = event.x/area.get_allocated_width(),event.y/area.get_allocated_height()
+        dx,dy = np.array([x,y])-self.face_anchor
+        self.gaze_target[:] = np.clip([2.8*dx,-2.8*dy],-1,1)
+        return False
+
+    def relax_gaze(self,_area,_event):
+        self.gaze_target.fill(0)
+        return False
+
+    def animation_time(self):
+        return (self.paused_at if self.paused else time.monotonic())-self.start
+
+    def tick(self):
+        if self.area.get_mapped() and not self.paused:
+            self.area.queue_render()
+        return GLib.SOURCE_CONTINUE
+
+    def start_action(self,name):
+        if not self.paused and self.action_start is None and name in self.model.clips:
+            self.action=name
+            self.action_start=self.animation_time()
+
+    def press(self, _area, event):
+        if event.button==1:
+            self.start_action("Greeting")
+        elif event.button==3:
+            menu=Gtk.Menu()
+            entries=[("Resume motion" if self.paused else "Pause motion",self.toggle,True)]
+            if "Stretch" in self.model.clips:
+                entries.append(("Stretch wings",lambda: self.start_action("Stretch"),
+                                not self.paused and self.action_start is None))
+            entries.append(("Quit Rune 3D",self.destroy,True))
+            for label,callback,enabled in entries:
+                item=Gtk.MenuItem(label=label)
+                item.set_sensitive(enabled)
+                item.connect("activate",lambda _item,run=callback: run())
+                menu.append(item)
+            menu.show_all()
+            menu.popup_at_pointer(event)
+        return True
+
+    def toggle(self):
+        now=time.monotonic()
+        if self.paused:
+            self.start+=now-self.paused_at
+        else:
+            self.paused_at=now
+        self.paused=not self.paused
+        self.area.queue_render()
+
+    def release_gl(self, area):
+        if self.program is not None:
+            area.make_current()
+            if hasattr(self,"buffers"):
+                GL.glDeleteBuffers(2,self.buffers)
+                GL.glDeleteVertexArrays(1,[self.vao])
+            if self.supersample_target is not None:
+                GL.glDeleteFramebuffers(1,[self.supersample_target])
+                GL.glDeleteRenderbuffers(2,self.supersample_buffers)
+            if self.normal_texture is not None:
+                GL.glDeleteTextures([self.normal_texture])
+            if self.ember_program is not None:
+                GL.glDeleteBuffers(1,[self.ember_buffer])
+                GL.glDeleteVertexArrays(1,[self.ember_vao])
+                GL.glDeleteProgram(self.ember_program)
+            if self.shadow_program is not None:
+                GL.glDeleteProgram(self.shadow_program)
+            if self.key_buffer is not None:
+                GL.glDeleteFramebuffers(1,[self.key_buffer])
+            if self.key_texture is not None:
+                GL.glDeleteTextures([self.key_texture])
+            if self.depth_program is not None:
+                GL.glDeleteProgram(self.depth_program)
+            GL.glDeleteProgram(self.program)
+
+    def close(self, _win):
+        GLib.source_remove(self.timer)
+        Gtk.main_quit()
+
+def choose_asset(directory,detail,size,turntable):
+    models={
+        "full":"Rune.glb",
+        "desktop":"Rune-desktop.glb",
+        "compact":"Rune-compact.glb",
+    }
+    if detail=="auto":
+        order=("compact","desktop","full") if size<=360 and not turntable else ("desktop","full")
+    else:
+        order=(detail,)
+    for name in order:
+        candidate=directory/models[name]
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"{models[order[0]]} is missing from the bundle")
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--window",action="store_true",help="open a regular preview window")
+    parser.add_argument("--turntable",action="store_true",help="orbit Rune in a regular preview window")
+    parser.add_argument("--above",action="store_true",help="use the top layer instead of the desktop layer")
+    parser.add_argument("--click-through",action="store_true",help="make the desktop surface ignore all clicks")
+    parser.add_argument("--still",action="store_true",help="start with animation paused")
+    parser.add_argument("--size",type=int,default=320,choices=range(160,721),metavar="160–720")
+    parser.add_argument("--detail",choices=("auto","compact","desktop","full"),default="auto",
+                        help="choose the mesh detail level (default: automatic by mascot size)")
+    parser.add_argument("--corner",choices=("bottom-right","bottom-left","top-right","top-left"),default="bottom-right")
+    parser.add_argument("--supersample",type=int,choices=(1,2),default=2,
+                        help="render at 1× or 2× the desktop surface resolution (default 2)")
+    parser.add_argument("--margin",type=int,default=8,help="distance from the nearest horizontal edge of usable space")
+    parser.add_argument("--smoke-test",type=int,metavar="SECONDS",help=argparse.SUPPRESS)
+    args=parser.parse_args()
+    args.window |= args.turntable
+    ready,_ = Gtk.init_check()
+    if not ready:
+        parser.exit(1,"Rune: a graphical session is required.\n")
+    directory = Path(__file__).resolve().parent
+    try:
+        asset = choose_asset(directory,args.detail,args.size,args.turntable)
+        model = RuneModel(asset)
+    except FileNotFoundError as exc:
+        parser.exit(1,f"Rune: {exc}\n")
+    win=RuneWindow(model,args)
+    try:
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except (ImportError, AttributeError):
+        signal_add = GLib.unix_signal_add
+    for sig in (signal.SIGINT,signal.SIGTERM):
+        signal_add(GLib.PRIORITY_DEFAULT,sig,win.destroy)
+    win.show_all()
+    if args.smoke_test:
+        GLib.timeout_add_seconds(args.smoke_test,win.destroy)
+    Gtk.main()
+    if args.smoke_test:
+        print(f"Layer shell: {win.layered}; OpenGL frames: {win.rendered}")
+    return 1 if win.failure or not win.rendered else 0
+
+if __name__=="__main__":
+    sys.exit(main())
