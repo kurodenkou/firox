@@ -41,7 +41,10 @@ import urllib.error
 import urllib.request
 
 STANDARD_IMAGE = "ghcr.io/kurodenkou/firox:latest"
-MEDIA_LABEL = "FIROXINST"
+# The installer ISO: its FAT partition (FIROXINST: the settings file, and
+# writable on a USB stick) and its ISO 9660 file system (FIROX_NETINST: a
+# read-only copy of the settings, all there is on a DVD or a VM's CD drive).
+MEDIA_LABELS = ("FIROXINST", "FIROX_NETINST")
 MEDIA = "/run/firox/media"
 TARGET = "/run/firox/target"
 SETTINGS_NAME = "firox-install.toml"
@@ -134,29 +137,37 @@ def cmdline():
     return opts
 
 
+def media_writable():
+    return os.path.ismount(MEDIA) and os.access(MEDIA, os.W_OK)
+
+
 def mount_media():
-    """Mount the installer's USB stick (if it booted from one) at MEDIA."""
-    dev = f"/dev/disk/by-label/{MEDIA_LABEL}"
+    """Mount the installer's media at MEDIA: the FAT partition if there is one
+    (read-write: the stick's settings, and somewhere to save the log), else the
+    ISO's own file system (read-only)."""
     if os.path.ismount(MEDIA):
         return True
-    for _ in range(10):                  # (udev may still be naming it)
-        if os.path.exists(dev):
+    for _ in range(10):                  # (udev may still be naming them)
+        if any(os.path.exists(f"/dev/disk/by-label/{label}") for label in MEDIA_LABELS):
             break
         time.sleep(0.5)
-    else:
-        return False
     os.makedirs(MEDIA, exist_ok=True)
-    return run(["mount", "-o", "rw,noatime,umask=0022", dev, MEDIA], check=False).returncode == 0
+    for label, opts in zip(MEDIA_LABELS, ("rw,noatime,umask=0022", "ro")):
+        dev = f"/dev/disk/by-label/{label}"
+        if os.path.exists(dev) and run(["mount", "-o", opts, dev, MEDIA], check=False).returncode == 0:
+            return True
+    return False
 
 
 def media_disk():
     """The disk the installer booted from (never offered for installing)."""
-    dev = f"/dev/disk/by-label/{MEDIA_LABEL}"
-    if not os.path.exists(dev):
-        return None
-    p = run(["lsblk", "-ndo", "PKNAME", os.path.realpath(dev)], check=False)
-    name = p.stdout.strip()
-    return f"/dev/{name}" if name else None
+    for label in MEDIA_LABELS:
+        dev = f"/dev/disk/by-label/{label}"
+        if os.path.exists(dev):
+            real = os.path.realpath(dev)
+            name = run(["lsblk", "-ndo", "PKNAME", real], check=False).stdout.strip()
+            return f"/dev/{name}" if name else real
+    return None
 
 
 def load_settings(opts):
@@ -474,7 +485,7 @@ def label(deploy, var):
 
 
 def save_log_to_media():
-    if os.path.ismount(MEDIA):
+    if media_writable():
         try:
             shutil.copy(LOG, os.path.join(MEDIA, "firox-install.log"))
             os.sync()
@@ -577,7 +588,7 @@ def interactive(settings):
             log(f"error: {e}")
             save_log_to_media()
             msgbox(f"{e}\n\nThe log is in /run/firox-install.log (Ctrl+Alt+F2 has a shell)"
-                   + (", and a copy is on the USB stick." if os.path.ismount(MEDIA) else "."), height=16)
+                   + (", and a copy is on the USB stick." if media_writable() else "."), height=16)
 
 
 def run_install(image, d):
@@ -657,7 +668,7 @@ def main():
             log(f"error: {e}")
             save_log_to_media()
             msgbox(f"The automatic install stopped:\n\n{e}\n\nThe log is in /run/firox-install.log"
-                   + (", and a copy is on the USB stick." if os.path.ismount(MEDIA) else ".")
+                   + (", and a copy is on the USB stick." if media_writable() else ".")
                    + "\n\nThe installer's menu comes next.", height=18)
     interactive(settings)
 

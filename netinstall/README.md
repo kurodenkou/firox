@@ -1,17 +1,17 @@
 # Firox network installer
 
-A small installer (a USB image of about 390 MB, instead of an ISO of
-several GB) that downloads Firox (about 3 GB) while it installs. It's a tiny Fedora
+A small installer ISO (about 370 MB, instead of the several GB of the
+Anaconda ISO) that downloads Firox (about 3 GB) while it installs. It's a tiny Fedora
 system that runs entirely from memory, gets online, and puts the published
 image on the disk with `bootc install to-disk`, then hands over to Firox's
 first-time setup as the Anaconda ISO does.
 
 ## Using it
 
-Write `firox-netinstall.img` to a USB stick (Fedora Media Writer, balenaEtcher,
-Rufus in DD mode, or `dd`), and start the computer from it. It needs UEFI
-(any computer from the last ten years or so) and works with Secure Boot on.
-The boot menu:
+`firox-netinstall.iso` boots in a virtual machine, from a DVD, or written to
+a USB stick (Fedora Media Writer, balenaEtcher, Rufus, or `dd`). It should
+also boot from a Ventoy stick, but that hasn't been tried yet. It needs UEFI (any computer from the last ten years or so) and
+works with Secure Boot on. The boot menu:
 
 | Entry | What it does |
 |---|---|
@@ -19,7 +19,8 @@ The boot menu:
 | Install Firox automatically (no questions) | Does what `firox-install.toml` on the stick says. It only erases a disk it's sure of (with `disk = "auto"`: the only internal disk), counts down first (any key cancels), and stops and asks when anything is unclear |
 | Boot from the hard disk | Leaves the installer |
 
-The stick is a plain FAT drive, so on any computer you can edit:
+Written to a USB stick, the ISO has a small FAT drive (labelled FIROXINST)
+besides its read-only ISO file system, so on any computer you can edit:
 
 - `firox-install.toml`: the automatic install's settings (edition, disk,
   countdown, what to do when done) and Wi-Fi for both paths. Every setting
@@ -27,8 +28,11 @@ The stick is a plain FAT drive, so on any computer you can edit:
 - `EFI/BOOT/grub.cfg`: the boot menu's countdown (`timeout`) and default
   entry (`default`).
 
-After an install the log is saved on the stick as `firox-install.log`. During
-one, Ctrl+Alt+F2 has a shell, and the log is `/run/firox-install.log`.
+After an install the log is saved there as `firox-install.log`. From a DVD, a
+VM's CD drive or Ventoy, the installer reads the ISO's own read-only copy of
+`firox-install.toml` (the defaults, unless you edit it before building), and
+`firox.config=URL` can point the automatic install at another one. During an
+install, Ctrl+Alt+F2 has a shell, and the log is `/run/firox-install.log`.
 
 ### Network booting
 
@@ -54,7 +58,7 @@ boot
 just build-netinstall
 ```
 
-writes `firox-netinstall.img`, `vmlinuz`, `initrd.img` and `SHA256SUMS` to
+writes `firox-netinstall.iso`, `vmlinuz`, `initrd.img` and `SHA256SUMS` to
 `output/netinstall`, with podman (or docker). It doesn't need a Firox image
 built first: the installer always installs the published one.
 
@@ -64,9 +68,17 @@ built first: the installer always installs the published one.
 | `rootfs/` | Files added to the installer system: the installer and its service |
 | `rootfs/usr/libexec/firox-netinstall/installer` | The installer itself (Python, with whiptail for its screens) |
 | `grub.cfg` | The boot menu |
-| `firox-install.toml` | The settings file put on the stick |
-| `mkmedia.sh` | Makes `vmlinuz`, `initrd.img` and the USB image from the installer system |
+| `firox-install.toml` | The settings file put in the ISO |
+| `mkmedia.sh` | Makes `vmlinuz`, `initrd.img` and the ISO from the installer system |
 | `build.sh` | Runs the build |
+
+How the ISO is laid out: an ISO 9660 file system (labelled FIROX_NETINST)
+with the kernel and initrd, and a small FAT partition appended to it (labelled
+FIROXINST, in the ISO's GPT) with shim, GRUB, the boot menu and the settings
+file. The firmware boots from the FAT partition: as the El Torito boot image
+from a DVD or a VM's CD drive, as the EFI system partition from a USB stick.
+From a CD, GRUB looks for its menu in the ISO's file system, where a small
+`grub.cfg` loads the one in the FAT partition.
 
 How it boots: the initramfs is the whole installer system, and its `/init` is
 systemd, so it starts as a normal system that lives in memory (it needs about

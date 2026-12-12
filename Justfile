@@ -427,8 +427,8 @@ build-raw $target_image=("localhost/" + image_name) $tag=default_tag: && (_build
 [group('Build Virtal Machine Image')]
 build-iso $target_image=("localhost/" + image_name) $tag=default_tag: && (_build-bib target_image tag "iso" "disk_config/iso.toml")
 
-# Build the network installer (a small USB image that downloads Firox while
-# it installs; see netinstall/README.md) into output/netinstall
+# Build the network installer (a small ISO that downloads Firox while it
+# installs; see netinstall/README.md) into output/netinstall
 [group('Build Virtal Machine Image')]
 build-netinstall:
     netinstall/build.sh output/netinstall
