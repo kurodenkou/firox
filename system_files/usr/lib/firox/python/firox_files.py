@@ -1,7 +1,9 @@
 """File selections shared by Explorer and the desktop (GTK 3)."""
+import os
+import subprocess
 import urllib.parse
 
-from gi.repository import Gdk, Gtk
+from gi.repository import Gdk, Gio, Gtk
 
 GNOME = "x-special/gnome-copied-files"
 URI_LIST = "text/uri-list"
@@ -105,3 +107,54 @@ def drag_data(data, uris):
 
 def dropped_files(data):
     return parse_files(data.get_data(), data.get_target().name())[1]
+
+
+def enable_drops(widget):
+    # DestDefaults.DROP would finish the drag as soon as bytes arrive,
+    # including asking the source to delete files we already moved.
+    widget.drag_dest_set(Gtk.DestDefaults.MOTION | Gtk.DestDefaults.HIGHLIGHT,
+                         drag_targets(), Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+    widget.connect("drag-drop", request_files)
+
+
+def request_files(widget, ctx, _x, _y, time):
+    target = widget.drag_dest_find_target(ctx, None)
+    if not target or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
+        return False
+    widget.drag_get_data(ctx, target, time)
+    return True
+
+
+def clear_cut(uris):
+    # A different clipboard selection may have arrived during the move.
+    if clipboard_get() != ("cut", uris):
+        return False
+    return subprocess.run(["wl-copy", "--clear"], check=False).returncode == 0
+
+
+def transfer_steps(uris, dest, move, unique_path):
+    """Plan the whole batch before starting any work."""
+    if not dest or not os.path.isdir(dest):
+        raise ValueError("This destination isn't a folder on disk.")
+    steps = []
+    reserved = set()
+    for uri in dict.fromkeys(uris):
+        source = Gio.File.new_for_uri(uri)
+        src = source.get_path()
+        name = source.get_basename()
+        if not name or name in (".", "..") or "/" in name:
+            raise ValueError(f"Invalid file name in {uri}")
+        if src is not None:
+            if move and os.path.dirname(os.path.abspath(src)) == os.path.abspath(dest):
+                continue
+            if os.path.commonpath([os.path.realpath(src), os.path.realpath(dest)]) == os.path.realpath(src):
+                raise ValueError(f"Can't put a folder inside itself: {src}")
+        target = unique_path(dest, name, reserved)
+        reserved.add(target)
+        if src is not None:
+            command = ["mv"] if move else ["cp", "-a"]
+            argv = command + ["-T", "--update=none-fail", "--", src, target]
+        else:
+            argv = ["gio", "move" if move else "copy", "--", uri, target]
+        steps.append((f"{'Moving' if move else 'Copying'} {os.path.basename(target)}", argv, src, target))
+    return steps

@@ -89,15 +89,16 @@ def human_size(n):
         n /= 1024
 
 
-def unique_path(folder, name):
+def unique_path(folder, name, reserved=()):
     path = os.path.join(folder, name)
-    if not os.path.lexists(path):
+    if path not in reserved and not os.path.lexists(path):
         return path
     stem, ext = os.path.splitext(name)
     if os.path.isdir(path):
         stem, ext = name, ""
     n = 2
-    while os.path.lexists(os.path.join(folder, f"{stem} ({n}){ext}")):
+    while (os.path.join(folder, f"{stem} ({n}){ext}") in reserved or
+           os.path.lexists(os.path.join(folder, f"{stem} ({n}){ext}"))):
         n += 1
     return os.path.join(folder, f"{stem} ({n}){ext}")
 
@@ -278,7 +279,9 @@ class Job:
 
     AUTO_CLOSE = 6          # seconds a window with only notes stays up
 
-    def __init__(self, parent, title, steps, done):
+    def __init__(self, parent, title, steps, done, completed=None):
+        self.completed = completed
+        self.failed = False
         self.parent, self.title, self.steps, self.done = parent, title, steps, done
         self.proc = None
         self.cancelled = False
@@ -408,9 +411,12 @@ class Job:
                         said = True
                         self.log(line)
                 self.proc.wait()
+                if self.proc.returncode != 0:
+                    self.failed = True
                 if self.proc.returncode != 0 and not said and not self.cancelled:
                     self.log(f"{label}: failed")
             except OSError as e:
+                self.failed = True
                 self.log(f"{label}: {e}")
             self.current_target = None
             if sizes is not None:
@@ -420,6 +426,8 @@ class Job:
         GLib.idle_add(self.finish)
 
     def finish(self):
+        if self.completed:
+            self.completed(not (self.failed or self.errors or self.cancelled))
         if self.cancelled:
             self.close()
         elif self.errors:
@@ -854,8 +862,7 @@ class Explorer(Gtk.ApplicationWindow):
         handle.add(box)
         # middle-click closes; files dropped on a tab go into its folder
         handle.connect("button-press-event", lambda _w, ev: ev.button == 2 and (self.close_tab(tab) or True))
-        handle.drag_dest_set(Gtk.DestDefaults.ALL, firox_files.drag_targets(),
-                             Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        firox_files.enable_drops(handle)
         handle.connect("drag-data-received", lambda _w, ctx, _x, _y, data, _i, t: self.drop_on_tab(tab, ctx, data, t))
         handle.show_all()
         tab.page.show_all()
@@ -940,8 +947,7 @@ class Explorer(Gtk.ApplicationWindow):
             Gtk.drag_finish(ctx, False, False, time_)
             return                          # its own folder
         move = ctx.get_selected_action() == Gdk.DragAction.MOVE
-        self.transfer(uris, tab.current, move=move)
-        Gtk.drag_finish(ctx, True, False, time_)
+        self.transfer(uris, tab.current, move, lambda ok: Gtk.drag_finish(ctx, ok, False, time_))
 
     # ---- small helpers
     @staticmethod
@@ -1805,29 +1811,18 @@ class Explorer(Gtk.ApplicationWindow):
             error_box(self, "Can't put files here", "This place doesn't have a folder on disk.")
         return path
 
-    def transfer(self, uris, folder=None, move=False):
-        dest = self.dest_path(folder)
-        if dest is None or not uris:
+    def transfer(self, uris, folder=None, move=False, completed=None):
+        try:
+            steps = firox_files.transfer_steps(uris, local_path(folder or self.current), move, unique_path)
+        except ValueError as err:
+            if completed:
+                completed(False)
+            error_box(self, "Can't put files here", str(err))
             return
-        steps = []
-        for uri in uris:
-            src = local_path(Gio.File.new_for_uri(uri))
-            base = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(uri).path.rstrip("/"))) or "file"
-            if src is not None:
-                if move and os.path.dirname(os.path.abspath(src)) == os.path.abspath(dest):
-                    continue
-                if os.path.abspath(dest).startswith(os.path.abspath(src) + os.sep) or \
-                        os.path.abspath(dest) == os.path.abspath(src):
-                    error_box(self, "Can't put a folder inside itself", src)
-                    return
-                target = unique_path(dest, os.path.basename(src.rstrip("/")))
-                argv = ["mv", "-n", "--", src, target] if move else ["cp", "-a", "--", src, target]
-            else:
-                target = unique_path(dest, base)
-                argv = ["gio", "move" if move else "copy", "--", uri, target]
-            steps.append((f"{'Moving' if move else 'Copying'} {os.path.basename(target)}", argv, src, target))
         if steps:
-            Job(self, "Moving files" if move else "Copying files", steps, self.update_status)
+            Job(self, "Moving files" if move else "Copying files", steps, self.update_status, completed)
+        elif completed:
+            completed(False)
 
     def copy(self, cut):
         uris = [r[C_URI] for r in self.selected_rows()]
@@ -1840,9 +1835,11 @@ class Explorer(Gtk.ApplicationWindow):
     def paste(self, folder=None):
         action, uris = firox_files.clipboard_get()
         if uris:
-            self.transfer(uris, folder, move=action == "cut")
-            if action == "cut":
-                subprocess.run(["wl-copy", "--clear"], check=False)
+            def done(ok):
+                if ok and action == "cut" and firox_files.clear_cut(uris):
+                    self.cut_uris.clear()
+
+            self.transfer(uris, folder, move=action == "cut", completed=done)
 
     def trash(self):
         files = self.selected_files()
@@ -2644,7 +2641,7 @@ class Explorer(Gtk.ApplicationWindow):
     def setup_dnd(self, view):
         actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE
         view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, firox_files.drag_targets(source=True), actions)
-        view.enable_model_drag_dest(firox_files.drag_targets(), actions)
+        firox_files.enable_drops(view)
         view.connect("drag-data-get", self.on_drag_get)
         view.connect("drag-data-received", self.on_drop)
 
@@ -2670,8 +2667,7 @@ class Explorer(Gtk.ApplicationWindow):
             Gtk.drag_finish(ctx, False, False, time_)
             return                          # dropped back in the same folder
         move = ctx.get_selected_action() == Gdk.DragAction.MOVE
-        self.transfer(uris, target, move=move)
-        Gtk.drag_finish(ctx, True, False, time_)
+        self.transfer(uris, target, move, lambda ok: Gtk.drag_finish(ctx, ok, False, time_))
 
 
 for _name in TAB_ATTRS:
