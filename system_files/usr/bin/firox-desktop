@@ -49,6 +49,7 @@ try:
     gi.require_version("Pango", "1.0")
     gi.require_version("PangoCairo", "1.0")
     from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango, PangoCairo  # noqa: E402
+    import firox_files
     import firox_monitors  # noqa: E402
     import firox_wallpaper  # noqa: E402
 except (ImportError, ValueError) as err:
@@ -64,7 +65,6 @@ CELL_W, CELL_H = 92, 90         # one icon's slot
 MARGIN_X, MARGIN_TOP = 10, 10
 MARGIN_BOTTOM = 44              # the taskbar
 DRAG_THRESHOLD = 6
-URI_TARGETS = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]
 DOUBLE = getattr(Gdk.EventType, "DOUBLE_BUTTON_PRESS", None) or getattr(Gdk.EventType, "_2BUTTON_PRESS")
 
 
@@ -82,20 +82,6 @@ def spawn(argv):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as err:
         print(f"firox-desktop: can't run {argv[0]}: {err}", file=sys.stderr)
-
-
-def unique_path(folder, name):
-    """folder/name, or "name (2)", "name (3)"... if that's taken."""
-    path = os.path.join(folder, name)
-    if not os.path.lexists(path):
-        return path
-    stem, ext = os.path.splitext(name)
-    if name.startswith(".") or os.path.isdir(path):
-        stem, ext = name, ""
-    n = 2
-    while os.path.lexists(os.path.join(folder, f"{stem} ({n}){ext}")):
-        n += 1
-    return os.path.join(folder, f"{stem} ({n}){ext}")
 
 
 def uri_to_path(uri):
@@ -257,8 +243,7 @@ class DesktopView(Gtk.DrawingArea):
         self.set_has_tooltip(True)
         self.connect("query-tooltip", self.on_tooltip)
         # Drag and drop: files out to other programs, files in from them
-        self.drag_dest_set(Gtk.DestDefaults.ALL, URI_TARGETS,
-                           Gdk.DragAction.COPY | Gdk.DragAction.MOVE | Gdk.DragAction.LINK)
+        firox_files.enable_drops(self)
         self.connect("drag-data-received", self.on_drop)
         self.connect("drag-motion", self.on_drag_motion)
         self.connect("drag-leave", lambda *_: self.set_drop_hover(None))
@@ -470,9 +455,9 @@ class DesktopView(Gtk.DrawingArea):
                 self.press = None
                 self.drag_items = [i for i in self.app.items if i.id in self.app.selected]
                 self.drag_origin = (px, py)
-                targets = Gtk.TargetList.new(URI_TARGETS)
+                targets = Gtk.TargetList.new(firox_files.drag_targets(source=True))
                 ctx = self.drag_begin_with_coordinates(
-                    targets, Gdk.DragAction.MOVE | Gdk.DragAction.COPY | Gdk.DragAction.LINK,
+                    targets, Gdk.DragAction.MOVE | Gdk.DragAction.COPY,
                     button, event, int(px), int(py))
                 if ctx is not None and item.cell is not None:
                     surf = self.app.icon_surface(item, self.get_scale_factor())
@@ -557,7 +542,7 @@ class DesktopView(Gtk.DrawingArea):
 
     # ---- drag and drop
     def on_drag_get(self, _w, _ctx, data, _info, _time):
-        data.set_uris([i.uri for i in self.drag_items])
+        firox_files.drag_data(data, [i.uri for i in self.drag_items])
 
     def on_drag_end(self, *_):
         self.drag_items = []
@@ -576,25 +561,28 @@ class DesktopView(Gtk.DrawingArea):
         self.set_drop_hover(item)
         return False
 
-    def on_drop(self, _w, ctx, x, y, data, _info, _time):
-        uris = [u for u in (data.get_uris() or []) if u]
+    def on_drop(self, _w, ctx, x, y, data, _info, time):
+        def finish(ok):
+            Gtk.drag_finish(ctx, ok, False, time)
+
+        uris = firox_files.dropped_files(data)
         target = self.item_at(x, y) if self.icons else None
         internal = Gtk.drag_get_source_widget(ctx) is self
         self.set_drop_hover(None)
-        if target is not None and target.accepts_drop() and target not in self.drag_items:
+        move = ctx.get_selected_action() == Gdk.DragAction.MOVE
+        if not uris or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
+            finish(False)
+        elif target is not None and target.accepts_drop() and target not in self.drag_items:
             if target.special == "Trash":
-                self.app.trash_uris(uris)
+                finish(self.app.trash_uris(uris))
             else:
-                move = internal or ctx.get_selected_action() == Gdk.DragAction.MOVE
-                self.app.transfer(uris, target.path, move=move)
-            return
-        if internal:
-            # Moving icons around the desktop
+                self.app.transfer(uris, target.path, move=move, completed=finish)
+        elif internal:
             ox, oy = self.drag_origin or (x, y)
             self.app.move_icons(self.drag_items, x - ox, y - oy, self)
-            return
-        move = ctx.get_selected_action() == Gdk.DragAction.MOVE
-        self.app.transfer(uris, self.app.folder, move=move, at=self.cell_at(x, y))
+            finish(True)
+        else:
+            self.app.transfer(uris, self.app.folder, move=move, at=self.cell_at(x, y), completed=finish)
 
 
 class DesktopWindow(Gtk.Window):
@@ -1054,77 +1042,60 @@ class Desktop:
         uris = [i.uri for i in items if i.is_file and not i.special]
         if not uris:
             return
-        payload = ("cut" if cut else "copy") + "\n" + "\n".join(uris)
-        try:
-            p = subprocess.Popen(["wl-copy", "--type", "x-special/gnome-copied-files"],
-                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            p.communicate(payload.encode(), timeout=5)
-        except (OSError, subprocess.SubprocessError) as err:
-            self.error("Couldn't copy", str(err))
+        if not firox_files.clipboard_set(uris, cut):
+            self.error("Couldn't copy", "The clipboard is unavailable.")
             return
         self.cut_uris = set(uris) if cut else set()
         self.redraw()
 
-    @staticmethod
-    def clipboard_files():
-        """(action, uris) from the clipboard, or (None, [])."""
-        try:
-            types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True,
-                                   timeout=3).stdout.split()
-        except (OSError, subprocess.SubprocessError):
-            return None, []
-        for t in ("x-special/gnome-copied-files", "text/uri-list"):
-            if t in types:
-                try:
-                    text = subprocess.run(["wl-paste", "--no-newline", "--type", t], capture_output=True,
-                                          text=True, timeout=3).stdout
-                except (OSError, subprocess.SubprocessError):
-                    return None, []
-                lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-                action = "copy"
-                if t.startswith("x-special") and lines and lines[0] in ("copy", "cut"):
-                    action = lines.pop(0)
-                return action, [ln for ln in lines if "://" in ln]
-        return None, []
-
-    def paste(self, at=None):
-        action, uris = self.clipboard_files()
+    def paste(self, at=None, folder=None):
+        action, uris = firox_files.clipboard_get()
         if not uris:
             return
-        self.transfer(uris, self.folder, move=action == "cut", at=at)
-        if action == "cut":
-            self.cut_uris = set()
-            subprocess.run(["wl-copy", "--clear"], check=False)
 
-    def transfer(self, uris, dest, move=False, at=None):
-        """Copy (or move) files into the folder `dest`, never overwriting."""
-        names = []
-        for uri in uris:
-            src = uri_to_path(uri)
-            if src is not None:
-                if os.path.dirname(os.path.abspath(src)) == os.path.abspath(dest):
-                    if move:
-                        continue                # already here
-                    target = unique_path(dest, os.path.basename(src))
-                else:
-                    target = unique_path(dest, os.path.basename(src.rstrip("/")))
-                argv = (["mv", "-n", "--", src, target] if move else ["cp", "-a", "--", src, target])
-            else:
-                base = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(uri).path.rstrip("/"))) or "file"
-                target = unique_path(dest, base)
-                argv = ["gio", "move" if move else "copy", "--", uri, target]
-            names.append(os.path.basename(target))
-            spawn_with_error(argv, self, f"Couldn't {'move' if move else 'copy'} {os.path.basename(target)}")
+        def done(ok):
+            if ok and action == "cut" and firox_files.clear_cut(uris):
+                self.cut_uris.clear()
+                self.redraw()
+
+        self.transfer(uris, folder or self.folder, move=action == "cut", at=at, completed=done)
+
+    def transfer(self, uris, dest, move=False, at=None, completed=None):
+        try:
+            steps = firox_files.transfer_steps(uris, dest, move)
+        except ValueError as err:
+            if completed:
+                completed(False)
+            self.error("Can't put files here", str(err))
+            return
+        remaining = len(steps)
+        if not remaining:
+            if completed:
+                completed(False)
+            return
+        success = True
+
+        def finished(ok):
+            nonlocal remaining, success
+            remaining -= 1
+            success = success and ok
+            if not remaining and completed:
+                completed(success)
+
         if dest == self.folder:
-            self.place_new(names, at)
+            self.place_new([os.path.basename(step[3]) for step in steps], at)
+        for label, argv, _src, _target in steps:
+            spawn_with_error(argv, self, f"{label} failed", finished)
 
     def trash(self, items):
         self.trash_uris([i.uri for i in items if i.is_file and not i.special])
 
     def trash_uris(self, uris):
         failed = []
+        skipped = False
         for uri in uris:
             if uri.startswith(("trash:", "computer:", "network:")) or uri_to_path(uri) == HOME:
+                skipped = True
                 continue
             try:
                 Gio.File.new_for_uri(uri).trash(None)
@@ -1132,6 +1103,8 @@ class Desktop:
                 failed.append(f"{urllib.parse.unquote(os.path.basename(uri))}: {err.message}")
         if failed:
             self.error("Some files couldn't be moved to the Recycle Bin", "\n".join(failed[:8]))
+
+        return not (skipped or failed)
 
     def delete_forever(self, items):
         items = [i for i in items if i.is_file and not i.special]
@@ -1154,14 +1127,14 @@ class Desktop:
 
     def new_item(self, kind, at=None):
         if kind == "folder":
-            path = unique_path(self.folder, "New Folder")
+            path = firox_files.unique_path(self.folder, "New Folder")
             try:
                 os.mkdir(path)
             except OSError as err:
                 self.error("Couldn't make a folder", str(err))
                 return
         else:
-            path = unique_path(self.folder, "New Text Document.txt")
+            path = firox_files.unique_path(self.folder, "New Text Document.txt")
             try:
                 open(path, "x").close()
             except OSError as err:
@@ -1426,9 +1399,7 @@ class Desktop:
         menu.popup_at_pointer(event)
 
     def paste_into(self, folder_item):
-        action, uris = self.clipboard_files()
-        if uris:
-            self.transfer(uris, folder_item.path, move=action == "cut")
+        self.paste(folder=folder_item.path)
 
     def desktop_menu(self, view, event):
         at = view.cell_at(event.x, event.y) if view.icons else None
@@ -1442,7 +1413,7 @@ class Desktop:
             menu.append(sub)
             self.add(menu, "R_efresh", self.reload)
             menu.append(Gtk.SeparatorMenuItem())
-            action, uris = self.clipboard_files()
+            action, uris = firox_files.clipboard_get()
             self.add(menu, "_Paste", (lambda: self.paste(at)) if uris else None)
             menu.append(Gtk.SeparatorMenuItem())
             new = Gtk.Menu()
@@ -1460,23 +1431,28 @@ class Desktop:
         menu.popup_at_pointer(event)
 
 
-def spawn_with_error(argv, desktop, title):
-    """Run a file operation in the background; tell the user if it fails."""
-    try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True)
-    except OSError as err:
-        desktop.error(title, str(err))
-        return
-
-    def check():
-        if proc.poll() is None:
-            return True
-        if proc.returncode != 0:
-            desktop.error(title, (proc.stderr.read() or "").strip()[:500])
+def spawn_with_error(argv, desktop, title, completed=None):
+    """Drain stderr asynchronously, including for large failed copies."""
+    def finished(proc, result):
+        try:
+            _, _, stderr = proc.communicate_finish(result)
+            ok = proc.get_successful()
+            reason = stderr.get_data().decode(errors="replace").strip() if stderr else ""
+        except GLib.Error as err:
+            ok, reason = False, err.message
+        if completed:
+            completed(ok)
         desktop.schedule_reload()
-        return False
-    GLib.timeout_add(150, check)
+        if not ok:
+            desktop.error(title, reason[:500])
+
+    try:
+        proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDERR_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE)
+        proc.communicate_async(None, None, finished)
+    except GLib.Error as err:
+        if completed:
+            completed(False)
+        desktop.error(title, err.message)
 
 
 class App(Gtk.Application):
