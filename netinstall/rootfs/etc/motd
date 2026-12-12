@@ -1,0 +1,4 @@
+
+This is the Firox installer's shell. Ctrl+Alt+F1 goes back to the installer.
+Its log: /run/firox-install.log   (and: journalctl -b)
+

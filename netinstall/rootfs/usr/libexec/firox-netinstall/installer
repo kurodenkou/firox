@@ -1,0 +1,659 @@
+#!/usr/bin/python3
+"""
+The Firox network installer.
+
+Runs on the first screen of the installer system (firox-installer.service).
+It gets online, then installs Firox straight from the registry with
+
+    bootc install to-disk --source-imgref docker://IMAGE ... DISK
+
+so the installer itself stays small. Two paths, chosen in the boot menu
+(the kernel option firox.mode=):
+
+    interactive   asks: Wi-Fi if needed, which edition, which disk, and to
+                  confirm erasing it (the default)
+    auto          asks nothing and does what firox-install.toml says (on the
+                  stick, or at the address in firox.config=URL). It only
+                  erases a disk it's sure of, and counts down first; when
+                  anything is unclear it stops and asks instead.
+
+After the install it leaves the flag for Firox's first-time setup
+(/var/lib/firox/oobe), which asks for the account, time zone, keyboard and
+computer name on the first start, as after the Anaconda ISO.
+
+Kernel options: firox.mode=interactive|auto, firox.config=URL (a settings
+file to download), firox.image=IMAGE (overrides the settings' image).
+"""
+
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import time
+import tomllib
+import tty
+import urllib.error
+import urllib.request
+
+STANDARD_IMAGE = "ghcr.io/kurodenkou/firox:latest"
+MEDIA_LABEL = "FIROXINST"
+MEDIA = "/run/firox/media"
+TARGET = "/run/firox/target"
+SETTINGS_NAME = "firox-install.toml"
+LOG = "/run/firox-install.log"
+MIN_DISK = 25 * 1000**3          # bytes: Firox with room for its updates
+REGISTRY_CHECK = "https://ghcr.io/v2/"
+TITLE = "Firox Linux installer"
+
+DEFAULTS = {"install": {"image": "auto", "disk": "auto", "countdown": 10, "when_done": "reboot"},
+            "wifi": {"name": "", "password": ""}}
+
+
+class Cancelled(Exception):
+    """The person backed out of a question: go back to the menu."""
+
+
+# ------------------------------------------------------------- logging ---
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+
+
+def say(msg=""):
+    """A line on the screen (the automatic path's output) and in the log."""
+    print(msg, flush=True)
+    if msg:
+        log(msg)
+
+
+def run(cmd, check=True, **kw):
+    log("$ " + " ".join(cmd))
+    p = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if p.returncode != 0:
+        log(f"  exit {p.returncode}: {(p.stderr or p.stdout).strip()[:500]}")
+        if check:
+            raise RuntimeError(f"{cmd[0]} failed: {(p.stderr or p.stdout).strip()[:300]}")
+    return p
+
+
+# -------------------------------------------------------------- screens ---
+
+def whiptail(*args):
+    """Run whiptail on the terminal; returns (ok, answer)."""
+    # whiptail draws on stdout and writes the answer to stderr
+    p = subprocess.run(["whiptail", "--title", TITLE, *args], stderr=subprocess.PIPE, text=True)
+    return p.returncode == 0, (p.stderr or "").strip()
+
+
+def msgbox(text, height=14, width=72):
+    whiptail("--msgbox", text, str(height), str(width))
+
+
+def yesno(text, yes="Yes", no="No", default_no=False, height=16, width=72):
+    args = ["--yes-button", yes, "--no-button", no]
+    if default_no:
+        args.append("--defaultno")
+    ok, _ = whiptail(*args, "--yesno", text, str(height), str(width))
+    return ok
+
+
+def menu(text, items, default=None, ok="OK", cancel="Back", height=20, width=76):
+    """items: [(tag, description)]. Returns the chosen tag; Cancelled on Back/Esc."""
+    args = ["--ok-button", ok, "--cancel-button", cancel, "--notags"]
+    if default:
+        args += ["--default-item", default]
+    flat = [x for it in items for x in it]
+    ok_, answer = whiptail(*args, "--menu", text, str(height), str(width), str(min(len(items), height - 8)), *flat)
+    if not ok_:
+        raise Cancelled()
+    return answer
+
+
+def clear():
+    print("\033[H\033[2J", end="", flush=True)
+
+
+# ------------------------------------------------------------- settings ---
+
+def cmdline():
+    try:
+        words = open("/proc/cmdline").read().split()
+    except OSError:
+        words = []
+    opts = {}
+    for w in words:
+        if w.startswith("firox.") and "=" in w:
+            k, v = w.split("=", 1)
+            opts[k[len("firox."):]] = v
+    return opts
+
+
+def mount_media():
+    """Mount the installer's USB stick (if it booted from one) at MEDIA."""
+    dev = f"/dev/disk/by-label/{MEDIA_LABEL}"
+    if os.path.ismount(MEDIA):
+        return True
+    for _ in range(10):                  # (udev may still be naming it)
+        if os.path.exists(dev):
+            break
+        time.sleep(0.5)
+    else:
+        return False
+    os.makedirs(MEDIA, exist_ok=True)
+    return run(["mount", "-o", "rw,noatime,umask=0022", dev, MEDIA], check=False).returncode == 0
+
+
+def media_disk():
+    """The disk the installer booted from (never offered for installing)."""
+    dev = f"/dev/disk/by-label/{MEDIA_LABEL}"
+    if not os.path.exists(dev):
+        return None
+    p = run(["lsblk", "-ndo", "PKNAME", os.path.realpath(dev)], check=False)
+    name = p.stdout.strip()
+    return f"/dev/{name}" if name else None
+
+
+def load_settings(opts):
+    """The settings file: downloaded from firox.config=URL, else from the stick."""
+    settings = json.loads(json.dumps(DEFAULTS))
+    text, source = None, None
+    if opts.get("config"):
+        url = opts["config"]
+        for _ in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=30) as r:
+                    text, source = r.read().decode(), url
+                break
+            except (OSError, urllib.error.URLError) as e:
+                log(f"settings: {url}: {e}")
+                time.sleep(5)
+        if text is None:
+            raise RuntimeError(f"Couldn't download the settings file from {url}.")
+    elif mount_media() and os.path.exists(os.path.join(MEDIA, SETTINGS_NAME)):
+        source = os.path.join(MEDIA, SETTINGS_NAME)
+        text = open(source, encoding="utf-8-sig").read()
+    if text is not None:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise RuntimeError(f"The settings file ({source}) has a mistake in it: {e}")
+        for section, values in data.items():
+            if section in settings and isinstance(values, dict):
+                settings[section].update(values)
+        log(f"settings from {source}: " + json.dumps(
+            {**settings, "wifi": {**settings["wifi"], "password": "***" if settings["wifi"]["password"] else ""}}))
+    if opts.get("image"):
+        settings["install"]["image"] = opts["image"]
+    return settings
+
+
+# -------------------------------------------------------------- network ---
+
+def online():
+    """Can we reach the registry Firox comes from? (Also catches a wrong clock.)"""
+    try:
+        urllib.request.urlopen(REGISTRY_CHECK, timeout=10)
+        return True
+    except urllib.error.HTTPError:
+        return True                      # 401: reachable, it just wants a token
+    except (OSError, urllib.error.URLError) as e:
+        log(f"online check: {e}")
+        return False
+
+
+def wait_online(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if online():
+            return True
+        time.sleep(3)
+    return online()
+
+
+def connect_wifi(name, password):
+    run(["nmcli", "radio", "wifi", "on"], check=False)
+    for attempt in range(4):
+        run(["nmcli", "device", "wifi", "rescan"], check=False)
+        time.sleep(3)
+        cmd = ["nmcli", "device", "wifi", "connect", name]
+        if password:
+            cmd += ["password", password]
+        if run(cmd, check=False).returncode == 0:
+            return True
+    return False
+
+
+def has_wifi():
+    return any(os.path.isdir(os.path.join(d, "wireless")) for d in glob.glob("/sys/class/net/*"))
+
+
+# --------------------------------------------------------------- images ---
+
+def nvidia_cards():
+    try:
+        out = subprocess.run(["lspci", "-nn"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln for ln in out.splitlines() if re.search(r"(VGA compatible|3D|Display) controller.*NVIDIA", ln, re.I)]
+
+
+def has_nvidia():
+    """The same check as Firox's first-time setup and `ujust install-nvidia`: NVIDIA's
+    open driver needs a GTX 16 / RTX 20 series card or newer; Kepler to Volta chips
+    (GK/GM/GP/GV) stay on the standard image."""
+    return any(not re.search(r"G(K|M|P|V)\d{3}", ln) for ln in nvidia_cards())
+
+
+def nvidia_image(ref):
+    name, _, tag = ref.rpartition(":")
+    if not name or "/" in tag:
+        name, tag = ref, "latest"
+    return f"{name}:{tag}" if name.endswith("-nvidia-open") else f"{name}-nvidia-open:{tag}"
+
+
+def image_for(choice):
+    if choice == "standard":
+        return STANDARD_IMAGE
+    if choice == "nvidia":
+        return nvidia_image(STANDARD_IMAGE)
+    if choice == "auto":
+        return nvidia_image(STANDARD_IMAGE) if has_nvidia() else STANDARD_IMAGE
+    return choice                        # a full image name
+
+
+# ---------------------------------------------------------------- disks ---
+
+def human(n):
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("bytes", "KB") or n >= 100 else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def disks():
+    p = run(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,TYPE,TRAN,RM,RO,HOTPLUG,MODEL,SERIAL"], check=False)
+    try:
+        devs = json.loads(p.stdout or "{}").get("blockdevices", [])
+    except ValueError:
+        devs = []
+    boot = media_disk()
+    out = []
+    for d in devs:
+        if d.get("type") != "disk" or d.get("ro") or (d.get("name") or "").startswith(("zram", "loop", "sr")):
+            continue
+        if d.get("path") == boot:
+            continue
+        d["size"] = int(d.get("size") or 0)
+        d["external"] = bool(d.get("rm") or d.get("hotplug") or d.get("tran") == "usb")
+        d["model"] = (d.get("model") or "").strip() or "Disk"
+        out.append(d)
+    return out
+
+
+def contents(path):
+    """What's on a disk, in words: 'Windows (NTFS, 476 GB), EFI system partition (FAT, 100 MB)'."""
+    p = run(["lsblk", "-J", "-b", "-o", "PATH,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL", path], check=False)
+    try:
+        parts = json.loads(p.stdout or "{}")["blockdevices"][0].get("children") or []
+    except (ValueError, KeyError, IndexError):
+        return "can't tell"
+    if not parts:
+        return "nothing (empty)"
+    names = []
+    for c in parts:
+        fs = (c.get("fstype") or "").lower()
+        label = c.get("label") or c.get("partlabel") or ""
+        kind = {"ntfs": "NTFS", "vfat": "FAT", "exfat": "exFAT", "ext4": "ext4", "btrfs": "Btrfs", "xfs": "XFS",
+                "crypto_luks": "encrypted", "swap": "swap", "bitlocker": "BitLocker"}.get(fs, fs or "unknown")
+        names.append(f"{label or 'a partition'} ({kind}, {human(int(c.get('size') or 0))})")
+    return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
+def describe(d):
+    return f"{d['model']}, {human(d['size'])} ({d['path']}{', USB' if d['external'] else ''})"
+
+
+def pick_disk_auto(setting):
+    """The disk the settings mean, or None if it isn't certain (then we ask)."""
+    all_disks = disks()
+    if setting and setting != "auto":
+        real = os.path.realpath(setting)
+        for d in all_disks:
+            if os.path.realpath(d["path"]) == real:
+                if d["size"] < MIN_DISK:
+                    say(f"{describe(d)} is too small for Firox (it needs {human(MIN_DISK)}).")
+                    return None
+                return d
+        say(f"The disk in the settings ({setting}) isn't in this computer.")
+        return None
+    candidates = [d for d in all_disks if not d["external"] and d["size"] >= MIN_DISK]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        say("This computer has no internal disk big enough for Firox.")
+    else:
+        say(f"This computer has {len(candidates)} internal disks, so the installer won't pick one by itself.")
+    return None
+
+
+def ask_disk():
+    while True:
+        all_disks = disks()
+        items = [(d["path"], f"{describe(d)}{'  - too small' if d['size'] < MIN_DISK else ''}") for d in all_disks]
+        if not items:
+            if yesno("No disk to install on was found.\n\nConnect one, then choose Look again.",
+                     yes="Look again", no="Back"):
+                continue
+            raise Cancelled()
+        path = menu("Which disk should Firox go on?\n\nEverything on it will be erased.", items,
+                    ok="Choose", height=20)
+        d = next(x for x in all_disks if x["path"] == path)
+        if d["size"] < MIN_DISK:
+            msgbox(f"{describe(d)} is too small for Firox: it needs at least {human(MIN_DISK)}.")
+            continue
+        return d
+
+
+def confirm_erase(d):
+    return yesno(f"Erase this disk and install Firox?\n\n  {describe(d)}\n\nOn it now: {contents(d['path'])}\n\n"
+                 "Everything on it will be gone. This can't be undone.",
+                 yes="Erase and install", no="Back", default_no=True, height=18)
+
+
+def countdown(seconds, what):
+    """'Erasing ... in N seconds'. Returns False if a key was pressed."""
+    if seconds <= 0:
+        return True
+    fd = sys.stdin.fileno()
+    try:
+        old = termios.tcgetattr(fd)
+    except termios.error:
+        old = None
+    try:
+        if old:
+            tty.setcbreak(fd)
+            termios.tcflush(fd, termios.TCIFLUSH)
+        for left in range(int(seconds), 0, -1):
+            print(f"\r  Erasing {what} in {left:2d} seconds. Press any key to cancel. ", end="", flush=True)
+            r, _, _ = select.select([sys.stdin], [], [], 1)
+            if r:
+                os.read(fd, 64)
+                print()
+                return False
+        print()
+        return True
+    finally:
+        if old:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+# -------------------------------------------------------------- install ---
+
+def install(image, d):
+    """bootc install to-disk, on the terminal (its progress bars need one), recorded
+    in the log with `script`."""
+    cmd = ["bootc", "install", "to-disk", "--wipe", "--filesystem", "btrfs",
+           "--source-imgref", f"docker://{image}", "--target-imgref", image,
+           d["path"]]
+    log("$ " + " ".join(cmd))
+    run(["umount", "-R", TARGET], check=False)
+    rc = subprocess.run(["script", "-q", "-e", "-a", "-c", " ".join(cmd), LOG]).returncode
+    if rc != 0:
+        raise RuntimeError(f"The install stopped (bootc exited with {rc}).")
+    finish(d)
+
+
+def finish(d):
+    """Leave the flag for first-time setup, labelled for SELinux, and a copy of the log."""
+    p = run(["lsblk", "-J", "-o", "PATH,FSTYPE", d["path"]])
+    parts = json.loads(p.stdout)["blockdevices"][0].get("children") or []
+    root = next((c["path"] for c in parts if c.get("fstype") in ("btrfs", "xfs", "ext4")), None)
+    if not root:
+        raise RuntimeError("Couldn't find the new system's partition.")
+    os.makedirs(TARGET, exist_ok=True)
+    run(["mount", root, TARGET])
+    try:
+        stateroots = glob.glob(os.path.join(TARGET, "ostree/deploy/*"))
+        if not stateroots:
+            raise RuntimeError("The new system has no deployment.")
+        sr = stateroots[0]
+        var = os.path.join(sr, "var")
+        os.makedirs(os.path.join(var, "lib/firox"), exist_ok=True)
+        open(os.path.join(var, "lib/firox/oobe"), "w").close()
+        os.makedirs(os.path.join(var, "log"), exist_ok=True)
+        shutil.copy(LOG, os.path.join(var, "log/firox-install.log"))
+        deploy = next((p for p in sorted(glob.glob(os.path.join(sr, "deploy/*.0"))) if os.path.isdir(p)), None)
+        if deploy:
+            label(deploy, var)
+    finally:
+        run(["umount", "-R", TARGET], check=False)
+
+
+def label(deploy, var):
+    """Give what we made in /var the SELinux labels the new system expects, with its
+    own setfiles and policy (this installer has neither SELinux nor a policy)."""
+    fc = "/etc/selinux/targeted/contexts/files/file_contexts"
+    if not os.path.exists(deploy + fc) or not os.path.exists(deploy + "/usr/sbin/setfiles"):
+        log("label: no policy or setfiles in the new system; skipped")
+        return
+    mounts = []
+    try:
+        for src, dst in ((var, "/var"), ("/proc", "/proc"), ("/sys", "/sys"), ("/dev", "/dev")):
+            run(["mount", "--bind", src, deploy + dst])
+            mounts.append(deploy + dst)
+        run(["chroot", deploy, "/usr/sbin/setfiles", "-F", fc, "/var/lib/firox", "/var/log"], check=False)
+    finally:
+        for m in reversed(mounts):
+            run(["umount", "-l", m], check=False)
+
+
+def save_log_to_media():
+    if os.path.ismount(MEDIA):
+        try:
+            shutil.copy(LOG, os.path.join(MEDIA, "firox-install.log"))
+            os.sync()
+        except OSError as e:
+            log(f"couldn't copy the log to the stick: {e}")
+
+
+def done(action):
+    save_log_to_media()
+    run(["umount", MEDIA], check=False)
+    if action == "poweroff":
+        subprocess.run(["systemctl", "poweroff"])
+    elif action == "reboot":
+        subprocess.run(["systemctl", "reboot"])
+    time.sleep(60)
+
+
+# ---------------------------------------------------------- interactive ---
+
+def network_screen(settings):
+    """Get online, asking for Wi-Fi if needed. Cancelled if the person gives up."""
+    wifi = settings["wifi"]
+    if online():
+        return
+    clear()
+    print("\n  Connecting to the internet...", flush=True)
+    if wait_online(20):
+        return
+    if wifi.get("name"):
+        print(f"  Connecting to the Wi-Fi network \"{wifi['name']}\"...", flush=True)
+        if connect_wifi(wifi["name"], wifi.get("password", "")) and wait_online(30):
+            return
+    while not online():
+        items = [("wifi", "Connect to a Wi-Fi network")] if has_wifi() else []
+        items += [("retry", "Try again (after plugging in a network cable)"), ("shell", "Open a shell")]
+        choice = menu("Firox is downloaded during the install, so the installer needs the internet, "
+                      "and it isn't connected." + ("" if has_wifi() else "\n\nNo Wi-Fi was found: "
+                                                   "plug in a network cable."), items, ok="Choose")
+        if choice == "wifi":
+            subprocess.run(["nmtui-connect"])
+        elif choice == "shell":
+            shell()
+        clear()
+        print("\n  Connecting...", flush=True)
+        wait_online(15)
+
+
+def edition_screen(settings):
+    choice = settings["install"].get("image", "auto")
+    if choice not in ("auto", "standard", "nvidia"):
+        return choice                    # a full image name from the settings
+    nv = has_nvidia()
+    items = [("standard", "Firox"), ("nvidia", "Firox for NVIDIA graphics (NVIDIA's driver built in)")]
+    note = ("This computer has an NVIDIA graphics card that NVIDIA's driver supports, "
+            "so the NVIDIA edition is recommended." if nv else
+            "The standard edition suits this computer.")
+    default = choice if choice != "auto" else ("nvidia" if nv else "standard")
+    return image_for(menu(f"Which edition of Firox?\n\n{note}", items, default=default, ok="Choose", height=16))
+
+
+def shell():
+    clear()
+    print("A shell in the installer. Type exit to go back.\n", flush=True)
+    subprocess.run(["/bin/bash", "-l"])
+
+
+def interactive(settings):
+    while True:
+        try:
+            choice = menu("Welcome! This installs Firox Linux on this computer, downloading it from the "
+                          "internet (about 3.5 GB).\n\nThe disk you choose is erased.",
+                          [("install", "Install Firox"), ("wifi", "Wi-Fi and network settings"),
+                           ("shell", "Open a shell"), ("reboot", "Restart"), ("poweroff", "Shut down")],
+                          ok="Choose", cancel="Shut down", height=18)
+        except Cancelled:
+            choice = "poweroff"
+        try:
+            if choice == "install":
+                network_screen(settings)
+                image = edition_screen(settings)
+                while True:
+                    d = ask_disk()
+                    if confirm_erase(d):
+                        break
+                run_install(image, d)
+                save_log_to_media()
+                msgbox("Firox is installed.\n\nRemove the installer's USB stick, then choose OK to restart. "
+                       "Firox's first-time setup (your account, time zone and keyboard) starts with it.")
+                done("reboot")
+            elif choice == "wifi":
+                subprocess.run(["nmtui"])
+            elif choice == "shell":
+                shell()
+            elif choice in ("reboot", "poweroff"):
+                if yesno("Restart the computer?" if choice == "reboot" else "Shut down the computer?"):
+                    done(choice)
+        except Cancelled:
+            continue
+        except RuntimeError as e:
+            log(f"error: {e}")
+            save_log_to_media()
+            msgbox(f"{e}\n\nThe log is in /run/firox-install.log (Ctrl+Alt+F2 has a shell)"
+                   + (", and a copy is on the USB stick." if os.path.ismount(MEDIA) else "."), height=16)
+
+
+def run_install(image, d):
+    clear()
+    say(f"\n  Installing {image}\n  on {describe(d)}\n")
+    install(image, d)
+    say("\n  Done.")
+
+
+# ------------------------------------------------------------ automatic ---
+
+def automatic(settings):
+    inst = settings["install"]
+    wifi = settings["wifi"]
+    clear()
+    say("Firox Linux: automatic install\n")
+    say("Connecting to the internet...")
+    if not wait_online(30) and wifi.get("name"):
+        say(f"Connecting to the Wi-Fi network \"{wifi['name']}\"...")
+        connect_wifi(wifi["name"], wifi.get("password", ""))
+        wait_online(30)
+    if not online():
+        say("The internet isn't connected.")
+        time.sleep(3)
+        network_screen(settings)         # asks (Cancelled: back to the menu)
+    image = image_for(inst.get("image", "auto"))
+    say(f"Edition: {image}")
+    d = pick_disk_auto(inst.get("disk", "auto"))
+    if d is None:
+        time.sleep(4)
+        while True:
+            d = ask_disk()
+            if confirm_erase(d):
+                break
+        clear()
+    else:
+        say(f"Disk: {describe(d)}")
+        say(f"On it now: {contents(d['path'])}\n")
+        if not countdown(int(inst.get("countdown", 10)), describe(d)):
+            say("Cancelled. Nothing was changed.")
+            time.sleep(2)
+            raise Cancelled()
+    run_install(image, d)
+    action = inst.get("when_done", "reboot")
+    if action == "wait":
+        save_log_to_media()
+        msgbox("Firox is installed. Remove the USB stick, then choose OK to restart.")
+        action = "reboot"
+    else:
+        say(f"\nFirox is installed. {'Restarting' if action == 'reboot' else 'Shutting down'} in 10 seconds.")
+        time.sleep(10)
+    done(action)
+
+
+# ----------------------------------------------------------------- main ---
+
+def main():
+    os.environ.setdefault("TERM", "linux")
+    opts = cmdline()
+    log(f"Firox installer, mode {opts.get('mode', 'interactive')}, options {opts}")
+    try:
+        settings = load_settings(opts)
+    except RuntimeError as e:
+        log(f"error: {e}")
+        msgbox(f"{e}\n\nThe installer will ask its questions instead.")
+        settings = json.loads(json.dumps(DEFAULTS))
+        opts["mode"] = "interactive"
+    # (the automatic path runs once per start: if the installer is restarted, it's the menu)
+    if opts.get("mode") == "auto" and not os.path.exists("/run/firox/auto-started"):
+        os.makedirs("/run/firox", exist_ok=True)
+        open("/run/firox/auto-started", "w").close()
+        try:
+            automatic(settings)
+        except Cancelled:
+            pass
+        except RuntimeError as e:
+            log(f"error: {e}")
+            save_log_to_media()
+            msgbox(f"The automatic install stopped:\n\n{e}\n\nThe log is in /run/firox-install.log"
+                   + (", and a copy is on the USB stick." if os.path.ismount(MEDIA) else ".")
+                   + "\n\nThe installer's menu comes next.", height=18)
+    interactive(settings)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:  # noqa: BLE001 (show it rather than restart silently)
+        import traceback
+        log(traceback.format_exc())
+        save_log_to_media()
+        print("\nThe installer stopped because of a problem it didn't expect. The details are in\n"
+              "/run/firox-install.log (Ctrl+Alt+F2 has a shell). Press Enter to start the installer again.",
+              flush=True)
+        try:
+            input()
+        except EOFError:
+            time.sleep(30)
+        sys.exit(1)
