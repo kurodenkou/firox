@@ -5,7 +5,8 @@
 # writes to OUT:
 #   firox-netinstall.iso      the installer: boots in VMs and from a DVD, and,
 #                             written to a USB stick, from that (UEFI, with
-#                             Secure Boot: Fedora's signed shim and GRUB)
+#                             Secure Boot: Fedora's signed shim and GRUB; and
+#                             BIOS, with GRUB)
 #   vmlinuz, initrd.img       the kernel and the whole installer system (for
 #                             network booting: iPXE, PXE, netboot.xyz)
 #   SHA256SUMS
@@ -18,6 +19,11 @@
 # stick. On a stick that partition is writable, so the settings file and the
 # boot menu can be edited on any computer, and the installer saves its log
 # there.
+#
+# BIOS computers boot GRUB's BIOS build from the ISO file system instead
+# (boot/grub2): as a second El Torito boot image from a DVD, through the
+# boot code in the ISO's MBR from a USB stick. Its grub.cfg loads the same
+# boot menu from the FAT partition.
 set -euo pipefail
 ROOTFS="$1"; OUT="$2"; VERSION="${3:-dev}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -38,13 +44,22 @@ cp "${efi}/fedora/mmx64.efi" "${ESP}/EFI/BOOT/mmx64.efi"        # MOK manager
 # ISO's own file system instead, so those just load the menu from the FAT
 # partition.
 cp "${HERE}/grub.cfg" "${ESP}/EFI/BOOT/grub.cfg"
-mkdir -p "${ISO}/EFI/fedora" "${ISO}/EFI/BOOT"
-for f in "${ESP}/EFI/fedora/grub.cfg" "${ISO}/EFI/fedora/grub.cfg" "${ISO}/EFI/BOOT/grub.cfg"; do
+mkdir -p "${ISO}/EFI/fedora" "${ISO}/EFI/BOOT" "${ISO}/boot/grub2/i386-pc"
+for f in "${ESP}/EFI/fedora/grub.cfg" "${ISO}/EFI/fedora/grub.cfg" "${ISO}/EFI/BOOT/grub.cfg" \
+         "${ISO}/boot/grub2/grub.cfg"; do
     cat > "${f}" <<'GRUB'
+insmod part_gpt
+insmod fat
 search --no-floppy --set=root --label FIROXINST
 configfile /EFI/BOOT/grub.cfg
 GRUB
 done
+# GRUB for BIOS: its modules, and the El Torito image that loads them (from
+# a USB stick, the MBR's boot code loads that image too).
+pc=/usr/lib/grub/i386-pc
+cp "${pc}"/*.mod "${pc}"/*.lst "${ISO}/boot/grub2/i386-pc/"
+grub2-mkimage -O i386-pc-eltorito -d "${pc}" -p /boot/grub2 \
+    -o "${ISO}/boot/grub2/i386-pc/eltorito.img" iso9660 biosdisk part_gpt part_msdos fat
 rm -rf "${ROOTFS}/boot/efi" "${ROOTFS}/usr/lib/efi" "${ROOTFS}/boot/"*
 echo "${VERSION}" > "${ROOTFS}/etc/firox-netinstall-version"
 
@@ -89,6 +104,11 @@ xorriso -as mkisofs -quiet -o "${OUT}/firox-netinstall.iso" \
     -V FIROX_NETINST -iso-level 3 -r -J -joliet-long \
     -append_partition 2 C12A7328-F81F-11D2-BA4B-00A0C93EC93B "${STAGE}/esp.img" \
     -appended_part_as_gpt \
+    --grub2-mbr "${pc}/boot_hybrid.img" --mbr-force-bootable \
+    -c boot/boot.cat \
+    -b boot/grub2/i386-pc/eltorito.img -no-emul-boot -boot-load-size 4 \
+        -boot-info-table --grub2-boot-info \
+    -eltorito-alt-boot \
     -e --interval:appended_partition_2:all:: -no-emul-boot \
     "${ISO}"
 rm -rf "${STAGE}"

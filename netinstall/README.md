@@ -10,8 +10,11 @@ first-time setup as the Anaconda ISO does.
 
 `firox-netinstall.iso` boots in a virtual machine, from a DVD, or written to
 a USB stick (Fedora Media Writer, balenaEtcher, Rufus, or `dd`). It should
-also boot from a Ventoy stick, but that hasn't been tried yet. It needs UEFI (any computer from the last ten years or so) and
-works with Secure Boot on. The boot menu:
+also boot from a Ventoy stick, but that hasn't been tried yet. It boots on
+UEFI computers, with Secure Boot on or off, and on older BIOS computers (and
+VMs set to BIOS, which is often the default). Firox installs and runs on
+both. On BIOS, loading the installer takes a little longer: GRUB reads it
+through the BIOS. The boot menu:
 
 | Entry | What it does |
 |---|---|
@@ -78,7 +81,10 @@ FIROXINST, in the ISO's GPT) with shim, GRUB, the boot menu and the settings
 file. The firmware boots from the FAT partition: as the El Torito boot image
 from a DVD or a VM's CD drive, as the EFI system partition from a USB stick.
 From a CD, GRUB looks for its menu in the ISO's file system, where a small
-`grub.cfg` loads the one in the FAT partition.
+`grub.cfg` loads the one in the FAT partition. BIOS computers boot GRUB's BIOS
+build from the ISO file system (`boot/grub2`) instead: as a second El Torito
+boot image from a DVD, through the boot code in the ISO's MBR from a USB
+stick. It loads the same boot menu from the FAT partition.
 
 How it boots: the initramfs is the whole installer system, and its `/init` is
 systemd, so it starts as a normal system that lives in memory (it needs about
