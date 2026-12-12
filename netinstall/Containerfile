@@ -3,8 +3,8 @@
 # Firox from the registry with `bootc install to-disk`. See README.md.
 #
 # Built by netinstall/build.sh (`just build-netinstall`), which turns the
-# "system" stage into vmlinuz + initrd.img and the "media" stage into a
-# USB image.
+# "system" stage into vmlinuz + initrd.img and the "media" stage into the
+# installer ISO.
 
 ARG FEDORA_VERSION=45
 
@@ -77,15 +77,13 @@ RUN set -euo pipefail; \
     python3 -m compileall -q /usr/libexec/firox-netinstall
 
 # ----------------------------------------------------------------- media --
-# vmlinuz + initrd.img, and a USB image with one FAT partition (so the
-# settings file on it can be edited on any computer): shim, GRUB and the
-# boot menu, the kernel and initrd, and firox-install.toml.
+# vmlinuz + initrd.img, and the installer ISO (see mkmedia.sh).
 FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS tools
 RUN --mount=type=secret,id=ca,required=false \
     set -euo pipefail; \
     ca=(); [ -s /run/secrets/ca ] && ca=(--setopt=sslcacert=/run/secrets/ca); \
     dnf -y "${ca[@]}" --setopt=install_weak_deps=False install \
-        cpio zstd dosfstools mtools util-linux \
+        cpio zstd dosfstools mtools util-linux xorriso \
     && dnf clean all
 
 FROM tools AS media

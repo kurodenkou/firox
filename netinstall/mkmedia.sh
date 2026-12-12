@@ -3,30 +3,48 @@
 # "media" stage):
 #   mkmedia.sh ROOTFS OUT VERSION
 # writes to OUT:
+#   firox-netinstall.iso      the installer: boots in VMs and from a DVD, and,
+#                             written to a USB stick, from that (UEFI, with
+#                             Secure Boot: Fedora's signed shim and GRUB)
 #   vmlinuz, initrd.img       the kernel and the whole installer system (for
 #                             network booting: iPXE, PXE, netboot.xyz)
-#   firox-netinstall.img      a USB image: GPT, one FAT partition labelled
-#                             FIROXINST with shim + GRUB (Secure Boot works),
-#                             the boot menu, the kernel and initrd, and the
-#                             settings file
 #   SHA256SUMS
+#
+# The ISO is a "hybrid": an ISO 9660 file system (labelled FIROX_NETINST)
+# with the kernel and initrd, plus a small FAT partition appended to it
+# (labelled FIROXINST) with shim, GRUB, the boot menu and the settings file.
+# The firmware boots from the FAT partition: as the El Torito boot image from
+# a DVD or in a VM, as the EFI system partition (in the ISO's GPT) from a USB
+# stick. On a stick that partition is writable, so the settings file and the
+# boot menu can be edited on any computer, and the installer saves its log
+# there.
 set -euo pipefail
 ROOTFS="$1"; OUT="$2"; VERSION="${3:-dev}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "${OUT}"
 STAGE="$(mktemp -d)"
+ISO="${STAGE}/iso"; ESP="${STAGE}/esp"
+mkdir -p "${ESP}/EFI/BOOT" "${ESP}/EFI/fedora" "${ISO}/images"
 
 # --- boot files out of the system (they aren't needed inside it) ---
 mv "${ROOTFS}/vmlinuz" "${OUT}/vmlinuz"
 efi="${ROOTFS}/boot/efi/EFI"
-mkdir -p "${STAGE}/EFI/BOOT" "${STAGE}/EFI/fedora" "${STAGE}/images"
-cp "${efi}/BOOT/BOOTX64.EFI" "${STAGE}/EFI/BOOT/BOOTX64.EFI"     # shim
-cp "${efi}/fedora/grubx64.efi" "${STAGE}/EFI/BOOT/grubx64.efi"
-cp "${efi}/fedora/mmx64.efi" "${STAGE}/EFI/BOOT/mmx64.efi"        # MOK manager
-# GRUB reads grub.cfg next to itself; Fedora's GRUB may also look in
-# EFI/fedora, so it's in both (the copy there only points to the first).
-cp "${HERE}/grub.cfg" "${STAGE}/EFI/BOOT/grub.cfg"
-printf 'search --no-floppy --set=root --label FIROXINST\nconfigfile /EFI/BOOT/grub.cfg\n' > "${STAGE}/EFI/fedora/grub.cfg"
+cp "${efi}/BOOT/BOOTX64.EFI" "${ESP}/EFI/BOOT/BOOTX64.EFI"     # shim
+cp "${efi}/fedora/grubx64.efi" "${ESP}/EFI/BOOT/grubx64.efi"
+cp "${efi}/fedora/mmx64.efi" "${ESP}/EFI/BOOT/mmx64.efi"        # MOK manager
+# The boot menu is EFI/BOOT/grub.cfg in the FAT partition, where it can be
+# edited. GRUB reads grub.cfg next to itself when it can (from a USB stick);
+# from a DVD or a VM's CD drive it looks in EFI/fedora (or EFI/BOOT) of the
+# ISO's own file system instead, so those just load the menu from the FAT
+# partition.
+cp "${HERE}/grub.cfg" "${ESP}/EFI/BOOT/grub.cfg"
+mkdir -p "${ISO}/EFI/fedora" "${ISO}/EFI/BOOT"
+for f in "${ESP}/EFI/fedora/grub.cfg" "${ISO}/EFI/fedora/grub.cfg" "${ISO}/EFI/BOOT/grub.cfg"; do
+    cat > "${f}" <<'GRUB'
+search --no-floppy --set=root --label FIROXINST
+configfile /EFI/BOOT/grub.cfg
+GRUB
+done
 rm -rf "${ROOTFS}/boot/efi" "${ROOTFS}/usr/lib/efi" "${ROOTFS}/boot/"*
 echo "${VERSION}" > "${ROOTFS}/etc/firox-netinstall-version"
 
@@ -34,42 +52,46 @@ echo "${VERSION}" > "${ROOTFS}/etc/firox-netinstall-version"
 ( cd "${ROOTFS}" && find . -mindepth 1 -path ./proc -prune -o -path ./sys -prune -o -print0 \
     | LC_ALL=C sort -z | cpio --null -o -H newc --quiet ) \
     | zstd -q -19 -T0 > "${OUT}/initrd.img"
-cp "${OUT}/vmlinuz" "${OUT}/initrd.img" "${STAGE}/images/"
-cp "${HERE}/firox-install.toml" "${STAGE}/firox-install.toml"
-cat > "${STAGE}/README.txt" <<EOF
+cp "${OUT}/vmlinuz" "${OUT}/initrd.img" "${ISO}/images/"
+
+# The settings file and a README on both: the FAT partition's copy is the
+# one that can be edited (on a USB stick); the ISO's is read when there's no
+# FAT partition to read (a DVD, a VM's CD drive, Ventoy).
+cat > "${STAGE}/README.txt" <<README
 Firox Linux network installer ${VERSION}
 
-Start the computer from this stick (often F12, F11, Esc or F8 at power on
-opens the boot menu). The installer downloads Firox (about 3 GB), so the
-computer needs the internet: a network cable, or Wi-Fi.
+Start the computer from this stick or disc (often F12, F11, Esc or F8 at
+power on opens the boot menu). The installer downloads Firox (about 3 GB),
+so the computer needs the internet: a network cable, or Wi-Fi.
 
-firox-install.toml (next to this file) holds the settings for the automatic
-install, and Wi-Fi for both. EFI/BOOT/grub.cfg is the boot menu: its
-timeout and default entry can be changed there.
-
-After an install, its log is saved here as firox-install.log.
+firox-install.toml holds the settings for the automatic install, and Wi-Fi
+for both. EFI/BOOT/grub.cfg is the boot menu: its timeout and default entry
+can be changed there. On a USB stick both are in its small FIROXINST drive,
+which can be edited on any computer, and the installer saves its log there
+(firox-install.log).
 
 https://firoxlinux.com
-EOF
+README
+for d in "${ESP}" "${ISO}"; do
+    cp "${HERE}/firox-install.toml" "${STAGE}/README.txt" "${d}/"
+done
 
-# --- the USB image ---
-# (room for the files, FAT32's own tables, and a few MB to spare for logs)
-mb=$(( ( $(du -sm --apparent-size "${STAGE}" | cut -f1) * 103 / 100 ) + 16 ))
-[ "${mb}" -ge 64 ] || mb=64
-IMG="${OUT}/firox-netinstall.img"
-rm -f "${IMG}"
-truncate -s "${mb}M" "${IMG}"
-sfdisk --quiet "${IMG}" <<'EOF'
-label: gpt
-start=2048, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="FIROXINST"
-EOF
-line="$(sfdisk --dump "${IMG}" | grep '^[^ ]*1 :')"
-pstart="$(sed -E 's/.*start= *([0-9]+).*/\1/' <<<"${line}")"
-psize="$(sed -E 's/.*size= *([0-9]+).*/\1/' <<<"${line}")"
-mkfs.vfat -F 32 -n FIROXINST --offset "${pstart}" "${IMG}" $(( psize / 2 )) >/dev/null
+# --- the FAT partition: its files, with a few MB to spare for logs ---
+kb=$(( $(du -sk --apparent-size "${ESP}" | cut -f1) + 8192 ))
+[ "${kb}" -ge 16384 ] || kb=16384
+mkfs.vfat -C -n FIROXINST "${STAGE}/esp.img" "${kb}" >/dev/null
 export MTOOLS_SKIP_CHECK=1
-mcopy -s -i "${IMG}@@$(( pstart * 512 ))" "${STAGE}"/* ::/
+mcopy -s -i "${STAGE}/esp.img" "${ESP}"/* ::/
+
+# --- the ISO ---
+rm -f "${OUT}/firox-netinstall.iso"
+xorriso -as mkisofs -quiet -o "${OUT}/firox-netinstall.iso" \
+    -V FIROX_NETINST -iso-level 3 -r -J -joliet-long \
+    -append_partition 2 C12A7328-F81F-11D2-BA4B-00A0C93EC93B "${STAGE}/esp.img" \
+    -appended_part_as_gpt \
+    -e --interval:appended_partition_2:all:: -no-emul-boot \
+    "${ISO}"
 rm -rf "${STAGE}"
 
-( cd "${OUT}" && sha256sum firox-netinstall.img vmlinuz initrd.img > SHA256SUMS )
+( cd "${OUT}" && sha256sum firox-netinstall.iso vmlinuz initrd.img > SHA256SUMS )
 ls -la "${OUT}"
