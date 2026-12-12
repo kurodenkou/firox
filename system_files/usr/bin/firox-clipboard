@@ -11,7 +11,7 @@
 #
 # On Wayland, copied text belongs to the app it was copied from and is gone
 # once that app closes. On every copy the watcher snapshots exactly what was
-# copied (an image, or the text: rich text keeps its words) and, when that
+# copied (files, an image, or text: rich text keeps its words) and, when that
 # app closes, puts that snapshot back, so copy -> close the window -> paste
 # works and pastes what you copied, never an older item. Items password
 # managers mark as sensitive are never stored or brought back. History for
@@ -101,7 +101,21 @@ snapshot() {
     tmp="$SNAP.new.$$"
     rm -rf "$tmp"; mkdir -p -m 700 "$tmp"
     img="$(printf '%s\n' "$types" | grep -m1 -x 'image/png' || printf '%s\n' "$types" | grep -m1 '^image/')"
-    if [ -n "$img" ]; then
+    # Keep file semantics ahead of the plain-text path fallback. wl-copy
+    # restores one type, so encode KDE cuts in the GNOME file-list format.
+    if grep -qx 'x-special/gnome-copied-files' <<< "$types"; then
+        wl-paste --no-newline --type x-special/gnome-copied-files > "$tmp/data" 2>/dev/null &&
+            echo x-special/gnome-copied-files > "$tmp/type"
+    elif grep -qx 'text/uri-list' <<< "$types"; then
+        if grep -qx 'application/x-kde-cutselection' <<< "$types" &&
+                [ "$(wl-paste -n -t application/x-kde-cutselection 2>/dev/null)" = 1 ]; then
+            echo cut > "$tmp/data"
+            echo x-special/gnome-copied-files > "$tmp/type"
+        else
+            echo text/uri-list > "$tmp/type"
+        fi
+        wl-paste -n -t text/uri-list >> "$tmp/data" 2>/dev/null || rm -f "$tmp/type"
+    elif [ -n "$img" ]; then
         wl-paste --no-newline --type "$img" > "$tmp/data" 2>/dev/null && echo "$img" > "$tmp/type"
     elif printf '%s\n' "$types" | grep -qx -e 'text/plain;charset=utf-8' -e 'text/plain' -e 'UTF8_STRING' \
             -e 'STRING' -e 'TEXT'; then
@@ -109,10 +123,8 @@ snapshot() {
     elif printf '%s\n' "$types" | grep -qx 'text/html'; then
         wl-paste --no-newline --type text/html 2>/dev/null | html_to_text > "$tmp/data" &&
             echo 'text/plain;charset=utf-8' > "$tmp/type"
-    elif printf '%s\n' "$types" | grep -qx 'text/uri-list'; then
-        wl-paste --no-newline --type text/uri-list > "$tmp/data" 2>/dev/null && echo 'text/uri-list' > "$tmp/type"
     fi
-    if [ -s "$tmp/type" ]; then
+    if [ -s "$tmp/type" ] && [ -s "$tmp/data" ]; then
         rm -rf "$SNAP"; mv "$tmp" "$SNAP"
     else
         rm -rf "$tmp" "$SNAP"           # (something we can't keep: don't bring back an older item)
