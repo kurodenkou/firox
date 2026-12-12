@@ -83,7 +83,7 @@ RUN --mount=type=secret,id=ca,required=false \
     set -euo pipefail; \
     ca=(); [ -s /run/secrets/ca ] && ca=(--setopt=sslcacert=/run/secrets/ca); \
     dnf -y "${ca[@]}" --setopt=install_weak_deps=False install \
-        cpio zstd dosfstools mtools util-linux xorriso \
+        cpio zstd dosfstools mtools util-linux xorriso grub2-tools grub2-pc-modules \
     && dnf clean all
 
 FROM tools AS media
