@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>News · Firox Linux</title>
-<meta name="description" content="News from the Firox Linux project: what's new in the desktop and in Firox's Darling, for running macOS apps.">
+<meta name="description" content="News from the Firox Linux project: what's new in the Firox desktop.">
 <meta property="og:title" content="News · Firox Linux">
-<meta property="og:description" content="News from the Firox Linux project: what's new in the desktop and in Firox's Darling, for running macOS apps.">
+<meta property="og:description" content="News from the Firox Linux project: what's new in the Firox desktop.">
 <link rel="icon" href="assets/firox-mascot-icon.png" type="image/png">
 <link rel="apple-touch-icon" href="assets/firox-mascot-icon.png">
 <link rel="stylesheet" href="assets/style.css">
@@ -23,7 +23,6 @@
         <a href="policy.html">Policy</a>
         <a href="install.html">Install</a>
         <a href="guide.html">Guide</a>
-        <a href="darling.html">Darling</a>
         <a href="rune.html">Rune</a>
         <a href="ai.html">AI use</a>
         <a href="https://github.com/kurodenkou/firox">GitHub</a>
@@ -39,11 +38,38 @@
 <main>
 <div class="wrap">
 
+<article class="post" id="2026-12-12">
+<p class="post-date"><time datetime="2026-12-12">12 December 2026</time></p>
+<h2>Firox is dropping Darling</h2>
+
+<p>For the last few weeks, a lot of Firox's work went into Darling, which runs macOS programs on Linux. Firox had its own fork of it, with support for apps made only for Apple Silicon and a Firox app for opening Mac apps. As of this update, all of that is gone from Firox.</p>
+
+<h3>What happened</h3>
+<p>When the fork was ready, I announced it on Darling's Discord, hoping some of the work would be useful upstream. The response was mild. I offered to help, and the Darling developers answered "Thanks but no thanks". When the conversation went on, they got defensive, and then played down the work that had gone into the fork.</p>
+<p>They're entitled to run their project as they like, and to turn down help. But I don't want Firox to depend on a project whose developers want nothing to do with it, and I don't want to keep putting time into one either. So Firox is stepping away from Darling entirely.</p>
+
+<h3>What's removed</h3>
+<ul>
+    <li><code>ujust darling</code> (install, build, update, remove and status)</li>
+    <li>macOS Apps (<code>firox-darling</code>), its Start menu folder, and opening <code>.dmg</code> files with Darling</li>
+    <li>the Darling page on this site, and Darling in the built-in help</li>
+</ul>
+
+<h3>If you installed it</h3>
+<p>Updating Firox doesn't touch what's already in your home folder. To clear it out, run these in a terminal:</p>
+<pre><code>podman rm --force darling
+podman unshare rm -rf ~/.darling ~/.local/share/firox-darling
+rm -f ~/.config/firox/darling.json ~/.local/share/applications/firox-darling*.desktop</code></pre>
+<p>The first removes Darling's container, the second your macOS files (and a source build, if you made one), and the last the settings and Start menu entries macOS Apps made. Your <code>~/Applications</code> folder is left alone.</p>
+
+<p>The rest of Firox carries on as before, and the time that went into Darling goes back into the desktop.</p>
+</article>
+
 <article class="post" id="2026-12-06">
 <p class="post-date"><time datetime="2026-12-06">6 December 2026</time></p>
-<h2>A busy few weeks: a better desktop, and macOS apps with Firox's Darling</h2>
+<h2>A busy few weeks: a better desktop</h2>
 
-<p>This is the first post on the Firox news page. Here's a look back at what has changed over the last few weeks. Some of it is general work on the Firox desktop. A lot of it is <b>Firox-Darling</b>, Firox's own build of Darling for running macOS apps.</p>
+<p>This is the first post on the Firox news page. Here's a look back at what has changed over the last few weeks.</p>
 
 <h3>The Firox desktop</h3>
 <ul>
@@ -69,39 +95,8 @@
     </li>
 </ul>
 
-<h3>Firox-Darling: macOS apps on Firox</h3>
-<p><a href="https://www.darlinghq.org/">Darling</a> runs macOS programs on Linux by providing macOS's system libraries. Firox now has <a href="https://github.com/kurodenkou/firox-darling-clean">its own build of it</a>, and most of the recent work has gone there.</p>
-<ul>
-    <li><b>Apps made only for Apple Silicon.</b> Firox's Darling can run ARM64 (Apple Silicon) apps on ordinary Intel and AMD computers, by translating them as they run. That covers Mac apps that no longer ship an Intel version. Keyboard input and shutting down cleanly now work for these apps too.</li>
-    <li><b>Easy to install.</b> Releases are built as RPM packages. <code>ujust darling install</code> installs the latest one in a container of its own, and <code>ujust darling update</code> keeps it current. If you want to try unreleased changes, <code>ujust darling build</code> builds it from source.</li>
-    <li><b>macOS Apps.</b> A new Firox app lists the Mac apps in <code>~/Applications</code> and opens them with Darling. It can install apps from a <code>.dmg</code> disk image (just double-click one) and add them to the Start menu.</li>
-    <li><b>Getting real apps to start.</b> Much of the work is filling in the parts of macOS that apps expect to find. That includes:
-        <ul>
-            <li>web views built on WebKitGTK</li>
-            <li>Tcl, Quick Look, Disk Arbitration and Swift's availability checks</li>
-            <li>many fixes to Darling's AppKit: controls, menus, views, colors, document types and titlebar accessories</li>
-            <li>fixes deeper down, in event queues and index sets</li>
-        </ul>
-        These came from working through Hex Fiend, Transmission, VLC, Sublime Text and Orion.</li>
-    <li><b>Better diagnostics.</b> A debug mode for the launcher, startup tracing, and a "doctor" that checks a Darling prefix. Together they make it much easier to see why an app didn't start.</li>
-</ul>
-<p><b>Where it stands:</b> it's still experimental.</p>
-<ul>
-    <li>Sublime Text launches and is somewhat usable.</li>
-    <li>Hex Fiend, VLC and Transmission now get as far as their windows, but aren't usable yet.</li>
-    <li>Keka and Orion don't launch yet.</li>
-</ul>
-<p>See the <a href="darling.html#compatibility">app compatibility list</a> and screenshots on the <a href="darling.html">Darling page</a>.</p>
-
 <h3>What's next</h3>
-<p>The next steps for Firox-Darling are to turn "launches" into "usable":</p>
-<ul>
-    <li>reading the modern interface files (nibs) that newer apps use</li>
-    <li>fixing a hang when Transmission reads the keychain</li>
-    <li>better font coverage</li>
-    <li>testing these apps from start to finish on real installs</li>
-</ul>
-<p>On the desktop side, bug reports keep driving the work, so if something's wrong, <a href="https://github.com/kurodenkou/firox/issues">please report it</a>.</p>
+<p>Bug reports keep driving the work, so if something's wrong, <a href="https://github.com/kurodenkou/firox/issues">please report it</a>.</p>
 </article>
 
 </div>
