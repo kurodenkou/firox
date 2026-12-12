@@ -38,6 +38,33 @@
 <main>
 <div class="wrap">
 
+<article class="post" id="2026-12-12">
+<p class="post-date"><time datetime="2026-12-12">12 December 2026</time></p>
+<h2>Firox is dropping Darling</h2>
+
+<p>For the last few weeks, a lot of Firox's work went into Darling, which runs macOS programs on Linux. Firox had its own fork of it, with support for apps made only for Apple Silicon and a Firox app for opening Mac apps. As of this update, all of that is gone from Firox.</p>
+
+<h3>What happened</h3>
+<p>When the fork was ready, I announced it on Darling's Discord, hoping some of the work would be useful upstream. The response was mild. I offered to help, and the Darling developers answered "Thanks but no thanks". When the conversation went on, they got defensive, and then played down the work that had gone into the fork.</p>
+<p>They're entitled to run their project as they like, and to turn down help. But I don't want Firox to depend on a project whose developers want nothing to do with it, and I don't want to keep putting time into one either. So Firox is stepping away from Darling entirely.</p>
+
+<h3>What's removed</h3>
+<ul>
+    <li><code>ujust darling</code> (install, build, update, remove and status)</li>
+    <li>macOS Apps (<code>firox-darling</code>), its Start menu folder, and opening <code>.dmg</code> files with Darling</li>
+    <li>the Darling page on this site, and Darling in the built-in help</li>
+</ul>
+
+<h3>If you installed it</h3>
+<p>Updating Firox doesn't touch what's already in your home folder. To clear it out, run these in a terminal:</p>
+<pre><code>podman rm --force darling
+podman unshare rm -rf ~/.darling ~/.local/share/firox-darling
+rm -f ~/.config/firox/darling.json ~/.local/share/applications/firox-darling*.desktop</code></pre>
+<p>The first removes Darling's container, the second your macOS files (and a source build, if you made one), and the last the settings and Start menu entries macOS Apps made. Your <code>~/Applications</code> folder is left alone.</p>
+
+<p>The rest of Firox carries on as before, and the time that went into Darling goes back into the desktop.</p>
+</article>
+
 <article class="post" id="2026-12-06">
 <p class="post-date"><time datetime="2026-12-06">6 December 2026</time></p>
 <h2>A busy few weeks: a better desktop</h2>
