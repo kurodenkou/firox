@@ -40,7 +40,7 @@ cat > "${STAGE}/README.txt" <<EOF
 Firox Linux network installer ${VERSION}
 
 Start the computer from this stick (often F12, F11, Esc or F8 at power on
-opens the boot menu). The installer downloads Firox (about 3.5 GB), so the
+opens the boot menu). The installer downloads Firox (about 3 GB), so the
 computer needs the internet: a network cable, or Wi-Fi.
 
 firox-install.toml (next to this file) holds the settings for the automatic

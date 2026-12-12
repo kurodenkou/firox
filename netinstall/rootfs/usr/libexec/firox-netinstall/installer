@@ -545,7 +545,7 @@ def interactive(settings):
     while True:
         try:
             choice = menu("Welcome! This installs Firox Linux on this computer, downloading it from the "
-                          "internet (about 3.5 GB).\n\nThe disk you choose is erased.",
+                          "internet (about 3 GB).\n\nThe disk you choose is erased.",
                           [("install", "Install Firox"), ("wifi", "Wi-Fi and network settings"),
                            ("shell", "Open a shell"), ("reboot", "Restart"), ("poweroff", "Shut down")],
                           ok="Choose", cancel="Shut down", height=18)
