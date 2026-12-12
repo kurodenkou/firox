@@ -1,0 +1,42 @@
+# Settings for the Firox installer.
+#
+# "Install Firox" (the first entry in the boot menu) asks its questions and
+# only uses the Wi-Fi settings below. "Install Firox automatically" asks
+# nothing and does what this file says.
+#
+# The automatic install ERASES A DISK without asking. It only goes ahead
+# when it's sure which disk: with disk = "auto" that's when the computer
+# has exactly one internal disk (USB drives and this stick never count).
+# Otherwise it stops and asks. Before it starts, it counts down (press any
+# key to cancel), unless countdown = 0.
+#
+# Lines starting with # are ignored. Remove the # to use a setting.
+
+[install]
+# Which Firox to install:
+#   "auto"      the NVIDIA edition on computers with a recent NVIDIA
+#               graphics card (GTX 16-series, RTX and newer), otherwise
+#               the standard one
+#   "standard"  always the standard edition
+#   "nvidia"    always the NVIDIA edition
+#   or a full image name, such as "ghcr.io/kurodenkou/firox:latest"
+#image = "auto"
+
+# The disk to install on (everything on it is erased):
+#   "auto"           the only internal disk; stops and asks if there are more
+#   "/dev/nvme0n1"   a disk by name
+#   "/dev/disk/by-id/..."  a disk by its serial number (safest, for a known computer)
+#disk = "auto"
+
+# Seconds to count down before erasing the disk (0 = no countdown).
+#countdown = 10
+
+# What to do when the automatic install has finished: "reboot", "poweroff"
+# or "wait" (show a message and wait for a key).
+#when_done = "reboot"
+
+[wifi]
+# A Wi-Fi network to connect to, if there's no network cable. Both paths
+# use it; the interactive one lets you pick a network if this is empty.
+#name = "My network"
+#password = "its password"

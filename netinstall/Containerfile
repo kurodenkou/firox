@@ -1,0 +1,98 @@
+# Firox network installer: a small Fedora system that runs entirely from
+# memory (its initramfs is the whole system), gets online, and installs
+# Firox from the registry with `bootc install to-disk`. See README.md.
+#
+# Built by netinstall/build.sh (`just build-netinstall`), which turns the
+# "system" stage into vmlinuz + initrd.img and the "media" stage into a
+# USB image.
+
+ARG FEDORA_VERSION=45
+
+# ---------------------------------------------------------------- system --
+FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS system
+
+# (A build behind a TLS-intercepting proxy can pass its CA as the build
+# secret "ca": dnf uses it for this step only, and it isn't kept.)
+RUN --mount=type=secret,id=ca,required=false \
+    set -euo pipefail; \
+    ca=(); [ -s /run/secrets/ca ] && ca=(--setopt=sslcacert=/run/secrets/ca); \
+    dnf -y "${ca[@]}" --setopt=install_weak_deps=False install \
+        kernel-core kernel-modules-core kernel-modules \
+        systemd systemd-udev dbus-broker util-linux util-linux-script kbd ncurses \
+        NetworkManager NetworkManager-wifi NetworkManager-tui wpa_supplicant chrony \
+        bootc bootupd ostree skopeo containers-common \
+        btrfs-progs dosfstools e2fsprogs xfsprogs \
+        python3 newt pciutils less \
+        shim-x64 grub2-efi-x64 \
+        iwlwifi-mvm-firmware iwlwifi-dvm-firmware realtek-firmware \
+        mt7xxx-firmware atheros-firmware brcmfmac-firmware \
+    && dnf clean all
+
+# Keep the drivers an installer needs (disks, USB, keyboards, network,
+# Wi-Fi) and drop the rest. The screen uses the firmware's framebuffer
+# (simpledrm, built into Fedora's kernel), so no graphics drivers.
+RUN set -euo pipefail; \
+    kver="$(ls /usr/lib/modules)"; m="/usr/lib/modules/${kver}/kernel"; \
+    rm -rf "${m}/sound" "${m}/drivers/gpu" "${m}/drivers/media" \
+        "${m}/drivers/infiniband" "${m}/drivers/isdn" "${m}/drivers/iio" \
+        "${m}/drivers/bluetooth" "${m}/net/bluetooth" "${m}/drivers/staging/media" \
+        "${m}/drivers/net/can" "${m}/net/can" "${m}/drivers/input/joystick" \
+        "${m}/drivers/input/touchscreen" "${m}/drivers/hwmon" "${m}/drivers/w1"; \
+    depmod -a "${kver}"; \
+    rm -rf /usr/lib/firmware/rtl_bt /usr/lib/firmware/intel/ibt-* /usr/lib/firmware/qca \
+        /usr/lib/firmware/mediatek/BT_* /usr/lib/firmware/brcm/*.hcd*; \
+    # Intel Wi-Fi ships every firmware version for each chip: this kernel
+    # loads the newest it supports, which is the newest here (same release).
+    cd /usr/lib/firmware/intel/iwlwifi 2>/dev/null || cd /usr/lib/firmware; \
+    for f in iwlwifi-*-[0-9]*.ucode*; do \
+        [ -e "${f}" ] || continue; base="${f%-*.ucode*}"; \
+        newest="$(ls -1 "${base}"-[0-9]*.ucode* | sed -E 's/.*-([0-9]+)\.ucode.*/\1 &/' | sort -n | tail -1 | cut -d' ' -f2)"; \
+        [ "${f}" = "${newest}" ] || rm -f "${f}"; \
+    done; cd /; \
+    rm -rf /usr/bin/dnf* /usr/lib64/libdnf5* /usr/bin/grub2-* /usr/sbin/grub2-* /usr/bin/eapol_test \
+        /usr/lib/sysimage/rpm /usr/share/misc/magic* /usr/share/hwdata/usb.ids /usr/share/hwdata/oui.txt \
+        /usr/share/hwdata/iab.txt "/usr/lib/modules/${kver}/System.map" "/usr/lib/modules/${kver}/symvers"*; \
+    rm -rf /usr/lib64/python3*/{test,idlelib,tkinter,ensurepip,pydoc_data,lib2to3,turtledemo,__phello__} \
+        /usr/share/doc /usr/share/man /usr/share/info /usr/share/licenses /usr/share/grub \
+        /var/cache/* /var/log/* /var/lib/dnf; \
+    find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} +; \
+    mv "/usr/lib/modules/${kver}/vmlinuz" /vmlinuz
+
+COPY rootfs/ /
+# bootc, run from here rather than from inside the image it installs, reads
+# its install settings from this system: so these are Firox's own (the
+# build gets them from system_files/, through the build context "firox").
+COPY --from=firox usr/lib/bootc/install/ /usr/lib/bootc/install/
+# The kernel runs /init from the initramfs: here that's systemd itself, so
+# this system boots as a normal (if RAM-only) system, not as an initrd.
+RUN set -euo pipefail; \
+    ln -sf usr/lib/systemd/systemd /init; \
+    : > /etc/machine-id; \
+    chmod 0755 /usr/libexec/firox-netinstall/installer; \
+    systemctl enable NetworkManager.service chronyd.service firox-installer.service \
+        getty@tty2.service; \
+    systemctl mask systemd-firstboot.service systemd-remount-fs.service \
+        getty@tty1.service autovt@tty1.service; \
+    systemctl set-default multi-user.target; \
+    python3 -m compileall -q /usr/libexec/firox-netinstall
+
+# ----------------------------------------------------------------- media --
+# vmlinuz + initrd.img, and a USB image with one FAT partition (so the
+# settings file on it can be edited on any computer): shim, GRUB and the
+# boot menu, the kernel and initrd, and firox-install.toml.
+FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS tools
+RUN --mount=type=secret,id=ca,required=false \
+    set -euo pipefail; \
+    ca=(); [ -s /run/secrets/ca ] && ca=(--setopt=sslcacert=/run/secrets/ca); \
+    dnf -y "${ca[@]}" --setopt=install_weak_deps=False install \
+        cpio zstd dosfstools mtools util-linux \
+    && dnf clean all
+
+FROM tools AS media
+ARG FIROX_NETINSTALL_VERSION=dev
+COPY --from=system / /rootfs/
+COPY grub.cfg firox-install.toml mkmedia.sh /work/
+RUN bash /work/mkmedia.sh /rootfs /out "${FIROX_NETINSTALL_VERSION}"
+
+FROM scratch AS out
+COPY --from=media /out/ /

@@ -427,6 +427,12 @@ build-raw $target_image=("localhost/" + image_name) $tag=default_tag: && (_build
 [group('Build Virtal Machine Image')]
 build-iso $target_image=("localhost/" + image_name) $tag=default_tag: && (_build-bib target_image tag "iso" "disk_config/iso.toml")
 
+# Build the network installer (a small USB image that downloads Firox while
+# it installs; see netinstall/README.md) into output/netinstall
+[group('Build Virtal Machine Image')]
+build-netinstall:
+    netinstall/build.sh output/netinstall
+
 # Rebuild a QCOW2 virtual machine image
 [group('Build Virtal Machine Image')]
 rebuild-qcow2 $target_image=("localhost/" + image_name) $tag=default_tag: && (_rebuild-bib target_image tag "qcow2" "disk_config/disk.toml")
