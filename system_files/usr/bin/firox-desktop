@@ -258,7 +258,7 @@ class DesktopView(Gtk.DrawingArea):
         self.connect("query-tooltip", self.on_tooltip)
         # Drag and drop: files out to other programs, files in from them
         self.drag_dest_set(Gtk.DestDefaults.ALL, URI_TARGETS,
-                           Gdk.DragAction.COPY | Gdk.DragAction.MOVE | Gdk.DragAction.LINK)
+                           Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
         self.connect("drag-data-received", self.on_drop)
         self.connect("drag-motion", self.on_drag_motion)
         self.connect("drag-leave", lambda *_: self.set_drop_hover(None))
@@ -472,7 +472,7 @@ class DesktopView(Gtk.DrawingArea):
                 self.drag_origin = (px, py)
                 targets = Gtk.TargetList.new(URI_TARGETS)
                 ctx = self.drag_begin_with_coordinates(
-                    targets, Gdk.DragAction.MOVE | Gdk.DragAction.COPY | Gdk.DragAction.LINK,
+                    targets, Gdk.DragAction.MOVE | Gdk.DragAction.COPY,
                     button, event, int(px), int(py))
                 if ctx is not None and item.cell is not None:
                     surf = self.app.icon_surface(item, self.get_scale_factor())
@@ -585,7 +585,7 @@ class DesktopView(Gtk.DrawingArea):
             if target.special == "Trash":
                 self.app.trash_uris(uris)
             else:
-                move = internal or ctx.get_selected_action() == Gdk.DragAction.MOVE
+                move = ctx.get_selected_action() == Gdk.DragAction.MOVE
                 self.app.transfer(uris, target.path, move=move)
             return
         if internal:

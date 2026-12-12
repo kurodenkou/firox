@@ -868,9 +868,6 @@ class Explorer(Gtk.ApplicationWindow):
     def tabs(self):
         return [self.page_tabs[self.notebook.get_nth_page(i)] for i in range(self.notebook.get_n_pages())]
 
-    def all_views(self):
-        return [v for t in self.page_tabs.values() for v in (t.icons, t.details)]
-
     def new_tab(self, location=None, switch=True):
         tab = self.build_tab()
         tab.label = Gtk.Label(label="…", ellipsize=Pango.EllipsizeMode.END, max_width_chars=24, width_chars=12)
@@ -965,14 +962,14 @@ class Explorer(Gtk.ApplicationWindow):
 
     def drop_on_tab(self, tab, ctx, data, time_):
         uris = [u for u in (data.get_uris() or []) if u]
-        if not uris or tab.current is None:
+        if not uris or tab.current is None or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
             Gtk.drag_finish(ctx, False, False, time_)
             return
         src = Gtk.drag_get_source_widget(ctx)
         if src in (tab.icons, tab.details):
             Gtk.drag_finish(ctx, False, False, time_)
             return                          # its own folder
-        move = ctx.get_selected_action() == Gdk.DragAction.MOVE or src in self.all_views()
+        move = ctx.get_selected_action() == Gdk.DragAction.MOVE
         self.transfer(uris, tab.current, move=move)
         Gtk.drag_finish(ctx, True, False, time_)
 
@@ -2674,7 +2671,7 @@ class Explorer(Gtk.ApplicationWindow):
     # ---- drag and drop
     def setup_dnd(self, view):
         targets = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]
-        actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE | Gdk.DragAction.LINK
+        actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE
         view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, targets, actions)
         view.enable_model_drag_dest(targets, actions)
         view.connect("drag-data-get", self.on_drag_get)
@@ -2686,6 +2683,9 @@ class Explorer(Gtk.ApplicationWindow):
     def on_drop(self, view, ctx, x, y, data, _info, time_):
         view.stop_emission_by_name("drag-data-received")   # not a row reorder
         uris = [u for u in (data.get_uris() or []) if u]
+        if not uris or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
+            Gtk.drag_finish(ctx, False, False, time_)
+            return
         target = None
         if view is self.icons:
             path = self.icons.get_path_at_pos(x, y)
@@ -2698,7 +2698,7 @@ class Explorer(Gtk.ApplicationWindow):
         if src in (self.icons, self.details) and target is None:
             Gtk.drag_finish(ctx, False, False, time_)
             return                          # dropped back in the same folder
-        move = ctx.get_selected_action() == Gdk.DragAction.MOVE or src in self.all_views()
+        move = ctx.get_selected_action() == Gdk.DragAction.MOVE
         self.transfer(uris, target, move=move)
         Gtk.drag_finish(ctx, True, False, time_)
 
