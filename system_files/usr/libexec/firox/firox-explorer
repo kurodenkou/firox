@@ -89,20 +89,6 @@ def human_size(n):
         n /= 1024
 
 
-def unique_path(folder, name, reserved=()):
-    path = os.path.join(folder, name)
-    if path not in reserved and not os.path.lexists(path):
-        return path
-    stem, ext = os.path.splitext(name)
-    if os.path.isdir(path):
-        stem, ext = name, ""
-    n = 2
-    while (os.path.join(folder, f"{stem} ({n}){ext}") in reserved or
-           os.path.lexists(os.path.join(folder, f"{stem} ({n}){ext}"))):
-        n += 1
-    return os.path.join(folder, f"{stem} ({n}){ext}")
-
-
 def local_path(gfile):
     try:
         return gfile.get_path()
@@ -939,7 +925,8 @@ class Explorer(Gtk.ApplicationWindow):
 
     def drop_on_tab(self, tab, ctx, data, time_):
         uris = firox_files.dropped_files(data)
-        if not uris or tab.current is None or ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE):
+        if (not uris or tab.current is None or
+                ctx.get_selected_action() not in (Gdk.DragAction.COPY, Gdk.DragAction.MOVE)):
             Gtk.drag_finish(ctx, False, False, time_)
             return
         src = Gtk.drag_get_source_widget(ctx)
@@ -1671,11 +1658,14 @@ class Explorer(Gtk.ApplicationWindow):
         if not self.ui() or self.tab is None:
             return
         n = len(self.filter)
-        sel = len(self.selected_paths())
+        # Both views share the model. During removal one view can still
+        # report the old last row while the other emits selection-changed.
+        paths = [p for p in self.selected_paths() if p.get_indices()[0] < n]
+        sel = len(paths)
         text = f"{n} item{'s' if n != 1 else ''}" if self.searching is None else \
             f"{n} result{'s' if n != 1 else ''} for “{self.searching}”"
         if sel:
-            size = sum(self.filter[p][C_SIZE] for p in self.selected_paths() if not self.filter[p][C_DIR])
+            size = sum(self.filter[p][C_SIZE] for p in paths if not self.filter[p][C_DIR])
             text += f", {sel} selected" + (f" ({human_size(size)})" if size else "")
         try:
             info = self.current.query_filesystem_info("filesystem::free", None)
@@ -1813,7 +1803,7 @@ class Explorer(Gtk.ApplicationWindow):
 
     def transfer(self, uris, folder=None, move=False, completed=None):
         try:
-            steps = firox_files.transfer_steps(uris, local_path(folder or self.current), move, unique_path)
+            steps = firox_files.transfer_steps(uris, local_path(folder or self.current), move)
         except ValueError as err:
             if completed:
                 completed(False)
@@ -1880,8 +1870,7 @@ class Explorer(Gtk.ApplicationWindow):
             orig = row[C_ORIG]
             if not orig:
                 continue
-            target = orig if not os.path.lexists(orig) else unique_path(os.path.dirname(orig),
-                                                                          os.path.basename(orig))
+            target = firox_files.unique_path(os.path.dirname(orig), os.path.basename(orig))
             try:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 Gio.File.new_for_uri(row[C_URI]).move(Gio.File.new_for_path(target), Gio.FileCopyFlags.NONE,
@@ -1926,7 +1915,7 @@ class Explorer(Gtk.ApplicationWindow):
         if dest is None:
             return
         name = ask_text(self, "New Folder", "Name of the new folder:", os.path.basename(
-            unique_path(dest, "New Folder")))
+            firox_files.unique_path(dest, "New Folder")))
         if not name:
             return
         try:
@@ -2237,7 +2226,7 @@ class Explorer(Gtk.ApplicationWindow):
         if dest is None:
             return
         name = ask_text(self, "New Text Document", "Name of the new document:", os.path.basename(
-            unique_path(dest, "New Text Document.txt")), select_stem=True)
+            firox_files.unique_path(dest, "New Text Document.txt")), select_stem=True)
         if not name:
             return
         if "/" in name:
@@ -2642,11 +2631,16 @@ class Explorer(Gtk.ApplicationWindow):
         actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE
         view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, firox_files.drag_targets(source=True), actions)
         firox_files.enable_drops(view)
+        view.connect("drag-begin", self.on_drag_begin)
         view.connect("drag-data-get", self.on_drag_get)
         view.connect("drag-data-received", self.on_drop)
 
-    def on_drag_get(self, _view, _ctx, data, _info, _time):
-        firox_files.drag_data(data, [r[C_URI] for r in self.selected_rows()])
+    def on_drag_begin(self, view, _ctx):
+        # The active tab or its selection can change before a client asks for data.
+        view.drag_uris = [r[C_URI] for r in self.selected_rows()]
+
+    def on_drag_get(self, view, _ctx, data, _info, _time):
+        firox_files.drag_data(data, view.drag_uris)
 
     def on_drop(self, view, ctx, x, y, data, _info, time_):
         view.stop_emission_by_name("drag-data-received")   # not a row reorder

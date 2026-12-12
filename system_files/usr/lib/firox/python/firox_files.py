@@ -129,13 +129,30 @@ def clear_cut(uris):
     # A different clipboard selection may have arrived during the move.
     if clipboard_get() != ("cut", uris):
         return False
-    return subprocess.run(["wl-copy", "--clear"], check=False).returncode == 0
+    try:
+        return subprocess.run(["wl-copy", "--clear"], timeout=3, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-def transfer_steps(uris, dest, move, unique_path):
+def unique_path(folder, name, reserved=()):
+    """Avoid collisions both on disk and within one transfer batch."""
+    path = os.path.join(folder, name)
+    stem, ext = os.path.splitext(name)
+    if os.path.isdir(path):
+        stem, ext = name, ""
+    n = 2
+    while path in reserved or os.path.lexists(path):
+        path = os.path.join(folder, f"{stem} ({n}){ext}")
+        n += 1
+    return path
+
+
+def transfer_steps(uris, dest, move):
     """Plan the whole batch before starting any work."""
     if not dest or not os.path.isdir(dest):
         raise ValueError("This destination isn't a folder on disk.")
+    real_dest = os.path.realpath(dest)
     steps = []
     reserved = set()
     for uri in dict.fromkeys(uris):
@@ -147,7 +164,8 @@ def transfer_steps(uris, dest, move, unique_path):
         if src is not None:
             if move and os.path.dirname(os.path.abspath(src)) == os.path.abspath(dest):
                 continue
-            if os.path.commonpath([os.path.realpath(src), os.path.realpath(dest)]) == os.path.realpath(src):
+            real_src = os.path.realpath(src)
+            if not os.path.islink(src) and os.path.commonpath([real_src, real_dest]) == real_src:
                 raise ValueError(f"Can't put a folder inside itself: {src}")
         target = unique_path(dest, name, reserved)
         reserved.add(target)

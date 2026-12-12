@@ -104,8 +104,17 @@ snapshot() {
     # Keep file semantics ahead of the plain-text path fallback. wl-copy
     # restores one type, so encode KDE cuts in the GNOME file-list format.
     if grep -qx 'x-special/gnome-copied-files' <<< "$types"; then
-        wl-paste --no-newline --type x-special/gnome-copied-files > "$tmp/data" 2>/dev/null &&
-            echo x-special/gnome-copied-files > "$tmp/type"
+        if wl-paste -n -t x-special/gnome-copied-files > "$tmp/data" 2>/dev/null; then
+            # Copies need no action marker. Restore the interoperable list
+            # when available, keeping GNOME-only offers and cuts intact.
+            if [ "$(head -n1 "$tmp/data")" = copy ] && grep -qx text/uri-list <<< "$types" &&
+                    wl-paste -n -t text/uri-list > "$tmp/uris" 2>/dev/null && [ -s "$tmp/uris" ]; then
+                mv "$tmp/uris" "$tmp/data"
+                echo text/uri-list > "$tmp/type"
+            else
+                echo x-special/gnome-copied-files > "$tmp/type"
+            fi
+        fi
     elif grep -qx 'text/uri-list' <<< "$types"; then
         if grep -qx 'application/x-kde-cutselection' <<< "$types" &&
                 [ "$(wl-paste -n -t application/x-kde-cutselection 2>/dev/null)" = 1 ]; then

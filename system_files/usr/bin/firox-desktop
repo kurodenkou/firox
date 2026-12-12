@@ -84,21 +84,6 @@ def spawn(argv):
         print(f"firox-desktop: can't run {argv[0]}: {err}", file=sys.stderr)
 
 
-def unique_path(folder, name, reserved=()):
-    """folder/name, or "name (2)", "name (3)"... if that's taken."""
-    path = os.path.join(folder, name)
-    if path not in reserved and not os.path.lexists(path):
-        return path
-    stem, ext = os.path.splitext(name)
-    if name.startswith(".") or os.path.isdir(path):
-        stem, ext = name, ""
-    n = 2
-    while (os.path.join(folder, f"{stem} ({n}){ext}") in reserved or
-           os.path.lexists(os.path.join(folder, f"{stem} ({n}){ext}"))):
-        n += 1
-    return os.path.join(folder, f"{stem} ({n}){ext}")
-
-
 def uri_to_path(uri):
     if uri.startswith("file://"):
         return urllib.parse.unquote(urllib.parse.urlparse(uri).path)
@@ -1077,7 +1062,7 @@ class Desktop:
 
     def transfer(self, uris, dest, move=False, at=None, completed=None):
         try:
-            steps = firox_files.transfer_steps(uris, dest, move, unique_path)
+            steps = firox_files.transfer_steps(uris, dest, move)
         except ValueError as err:
             if completed:
                 completed(False)
@@ -1142,14 +1127,14 @@ class Desktop:
 
     def new_item(self, kind, at=None):
         if kind == "folder":
-            path = unique_path(self.folder, "New Folder")
+            path = firox_files.unique_path(self.folder, "New Folder")
             try:
                 os.mkdir(path)
             except OSError as err:
                 self.error("Couldn't make a folder", str(err))
                 return
         else:
-            path = unique_path(self.folder, "New Text Document.txt")
+            path = firox_files.unique_path(self.folder, "New Text Document.txt")
             try:
                 open(path, "x").close()
             except OSError as err:
