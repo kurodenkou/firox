@@ -38,6 +38,52 @@
 <main>
 <div class="wrap">
 
+<article class="post" id="2026-12-14">
+<p class="post-date"><time datetime="2026-12-14">14 December 2026</time></p>
+<h2>Release notes for December 13 2026, and a network installer</h2>
+
+<p>Today's release, <a href="https://github.com/kurodenkou/firox/releases/tag/20261213">December 13 2026</a>, is out. The big news is a new way to install Firox, but first, here's everything in it.</p>
+
+<h3>What's in this release</h3>
+<ul>
+    <li><b>The Firox network installer.</b> A small installer ISO that downloads Firox while it installs. More on it below.</li>
+    <li><b>Copy, paste and drag and drop in Explorer and on the desktop.</b>
+        <ul>
+            <li>Copying and moving files between Explorer, the desktop and other apps now works properly: browsers, Electron apps, GNOME and KDE apps.</li>
+            <li>Dragging does what it says (copy, or Shift to move), and a cut is only cleared once the move has worked.</li>
+            <li>Dropping many files at once no longer finishes twice or trips over files with the same name.</li>
+        </ul>
+    </li>
+    <li><b>Explorer's copy window.</b> It shows progress by size ("4.5 MB of 6.0 MB"), and messages go into a Details log instead of a big error box. Copies to USB drives and network folders no longer look like they failed when only dates or permissions couldn't be kept.</li>
+    <li><b>Darling is gone.</b> <a href="#2026-12-12">Why, and how to clean up</a>.</li>
+    <li><b>Rune in 3D.</b> Work has started on a 3D model of Rune, with idle, greeting and stretch animations. It's only a preview in the source for now, not part of the system yet.</li>
+    <li><b>This website.</b> It's now at <a href="https://firoxlinux.com">firoxlinux.com</a>, and it has this News page.</li>
+</ul>
+<p>As always, Firox updates itself. To get the release now instead of waiting, run <code>ujust update</code> or restart after the update has downloaded.</p>
+
+<h3>The network installer is really cool</h3>
+<p>Until now, installing Firox meant building an installer ISO of several gigabytes and writing it to a USB stick. The network installer is about <b>370 MB</b>. It's a tiny Fedora system that runs entirely from memory: it gets online, downloads Firox (about 3 GB) straight from where updates come from, and installs it. Then the usual first-time setup takes over. You always get the latest Firox, with nothing to build.</p>
+<p>When it starts, there's a boot menu with two ways to install:</p>
+<ul>
+    <li><b>Install Firox (asks questions).</b> This starts by itself after 30 seconds. It helps with Wi-Fi if there's no cable and suggests the right edition (standard, or NVIDIA for a recent NVIDIA card). It asks which disk to use and confirms before it erases anything.</li>
+    <li><b>Install Firox automatically (no questions).</b> Pick it and walk away. It only goes ahead when it's sure which disk to use (on a computer with one internal disk), counts down first so you can cancel with any key, and stops and asks if anything is unclear. Handy for setting up a lot of computers at once.</li>
+</ul>
+<p>Some more good things about it:</p>
+<ul>
+    <li><b>It runs almost anywhere:</b>
+        <ul>
+            <li>in a virtual machine, from a DVD, or written to a USB stick with Fedora Media Writer, Rufus, balenaEtcher or <code>dd</code></li>
+            <li>on UEFI computers, with Secure Boot on (it uses Fedora's signed boot files)</li>
+            <li>on older BIOS computers, and on VMs set to BIOS</li>
+        </ul>
+    </li>
+    <li><b>Edit its settings on any computer.</b> A USB stick made from the ISO has a small drive called FIROXINST. You can open it on Windows, a Mac or Linux and edit <code>firox-install.toml</code> to choose what the automatic install does: the edition, the disk, the countdown, Wi-Fi, and what happens when it's done. The boot menu's countdown can be changed there too, and the installer leaves its log there afterwards.</li>
+    <li><b>Network booting.</b> If you build it yourself, the build also makes the installer's kernel and system as separate files, for booting over the network with iPXE, PXE or netboot.xyz.</li>
+</ul>
+<p><b>Get it:</b> download <code>firox-netinstall.iso</code> from the <a href="https://github.com/kurodenkou/firox/releases/tag/20261213">December 13 2026 release</a>, or build it yourself with <code>just build-netinstall</code>. It needs a wired or Wi-Fi connection and at least 3 GB of memory. On BIOS computers, loading the installer takes a little longer than on UEFI.</p>
+<p>The installer is brand new, and support for BIOS computers is the newest part of it. The full-size ISO still works if you need to install without internet. If the network installer gives you any trouble, <a href="https://github.com/kurodenkou/firox/issues">please report it</a> and say what kind of computer or VM it was.</p>
+</article>
+
 <article class="post" id="2026-12-12">
 <p class="post-date"><time datetime="2026-12-12">12 December 2026</time></p>
 <h2>Firox is dropping Darling</h2>
