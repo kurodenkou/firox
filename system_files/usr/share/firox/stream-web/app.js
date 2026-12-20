@@ -176,6 +176,15 @@ async function handle(k, d, name) {
     case "R":
         rumble(d);
         break;
+    case "d": {
+        const picker = $("monitor");
+        picker.replaceChildren(...d.outputs.map(name => new Option(name, name)));
+        picker.value = d.active || "";
+        picker.hidden = $("b-monitor").hidden = d.outputs.length < 2;
+        picker.title = d.label;
+        if (d.message) toast(d.message);
+        break;
+    }
     case "z": {                                 // the picture quality the host is sending
         const first = !qualityKnown, mine = store(QUALITY);
         qualityKnown = true;
@@ -259,6 +268,7 @@ function play() {
 
 function begin() {
     streaming = true;
+    $("monitor").hidden = $("b-monitor").hidden = true;
     $("start").hidden = true;
     $("stage").hidden = false;
     $("title").textContent = hostName || "Firox Stream";
@@ -339,14 +349,14 @@ function flush() {
 
 const typing = $("typing");
 document.addEventListener("keydown", (ev) => {
-    if (!streaming || ev.target === typing) return;
+    if (!streaming || ev.target === typing || ev.target === $("monitor")) return;
     const code = KEYS[ev.code];
     if (!code) return;
     ev.preventDefault();
     if (!ev.repeat) input(["k", code, 1]);
 }, true);
 document.addEventListener("keyup", (ev) => {
-    if (!streaming || ev.target === typing) return;
+    if (!streaming || ev.target === typing || ev.target === $("monitor")) return;
     const code = KEYS[ev.code];
     if (!code) return;
     ev.preventDefault();
@@ -517,6 +527,11 @@ document.addEventListener("pointerlockchange", () => {
     if (locked()) toast("The mouse is captured. Press Esc to let go.");
 });
 $("b-keys").onclick = () => { typing.value = ""; typing.focus(); };
+$("monitor").onchange = () => {
+    send("D", { output: $("monitor").value });
+    $("monitor").blur();
+};
+$("b-monitor").onclick = () => send("D");
 $("b-wake").onclick = () => { send("W"); toast("Waking its screen"); };
 $("b-unlock").onclick = () => {
     const password = prompt(`The password for ${hostName}:`);

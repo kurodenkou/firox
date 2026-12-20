@@ -45,6 +45,7 @@ stays in the window and moves the other computer's mouse by relative
 motion).
     Ctrl+Alt+Shift+Z  release the mouse     Ctrl+Alt+Shift+M  capture on click on/off
     Ctrl+Alt+Shift+F  full screen           Ctrl+Alt+Shift+Q  stop
+    Ctrl+Alt+Shift+D  show the next host monitor (for everyone watching)
     Ctrl+Alt+Shift+U  unlock it (its password)  Ctrl+Alt+Shift+W  wake its screen
     Ctrl+Alt+Shift+Up / Down  picture quality: Speed, Balanced, Quality, Best
                       (the bitrate, changed while streaming; remembered)
@@ -121,6 +122,7 @@ CONF = os.path.join(CONFIG, "stream.json")
 HOSTS = os.path.join(CONFIG, "stream-hosts.json")
 CERT_DIR = os.path.join(CONFIG, "stream")
 LOG = os.path.join(STATE_DIR, "stream.log")
+LAST_MONITOR = os.path.join(STATE_DIR, "stream-last-monitor.json")
 # Read by /usr/libexec/firox/screencast-chooser: which monitor to share
 CHOOSER_HINT = os.path.join(STATE_DIR, "screencast-output")
 PORT = 48300
@@ -846,7 +848,7 @@ class WebViewer(Channel):
     stream ids)."""
 
     VIDEO_PT, AUDIO_PT, AV1_PT = 96, 97, 98
-    INPUT = set("IGFWUQZ")                   # what a page may send once it's watching
+    INPUT = set("IGFWUQZD")                   # what a page may send once it's watching
 
     def __init__(self, sock, rest=b"", codecs=None):
         super().__init__(sock, None, self._closed)
@@ -2169,6 +2171,9 @@ class Session:
         self.locked = False
         self.ended = False
         self.output = None
+        self.next_monitor = threading.Event()
+        self.requested_output = None
+        self.monitors = []
         self.quality = None                 # the picture quality now (viewers can change it)
         self.first_codecs = ["h264"]        # what the first viewer can decode (set by Host.stream)
 
@@ -2199,7 +2204,7 @@ class Session:
         order = ([setting] if setting in CODECS else []) + [c for c in ("av1", "h265") if c != setting]
         return [c for c in order if c not in unavailable and all(c in s for s in codec_sets)] + ["h264"]
 
-    def start(self, conf):
+    def start(self, conf, viewer_id):
         import firox_monitors
         self.conf = conf
         self.quality = quality_of(conf.get("quality"))[0]
@@ -2208,7 +2213,10 @@ class Session:
         keep_awake(True)
         wake_screen()
         time.sleep(0.5)                     # monitors coming back on
-        self.output = firox_monitors.main_name()
+        outputs = firox_monitors.outputs()
+        self.monitors = sorted(o["name"] for o in outputs if o["enabled"])
+        preferred = _load(LAST_MONITOR, {}).get(viewer_id)
+        self.output = preferred if preferred in self.monitors else firox_monitors.main_name(outputs)
         self.capture, self.cast, self.cursor = self.host.open_capture(conf, self, self.output)
         try:
             self.injector = Injector(self.output)
@@ -2243,6 +2251,7 @@ class Session:
         # The newcomer's decoder needs the stream headers and a key frame
         for kind, caps in (self.capture.caps if self.capture else {}).items():
             channel.send("K", {"kind": kind, "caps": caps})
+        channel.send("d", self.monitor_status())
         channel.send("z", {"quality": self.quality})
         if self.capture:
             self.capture.request_key()
@@ -2338,6 +2347,14 @@ class Session:
             if ch.backlog() <= BACKLOG_LIMIT:
                 ch.send("A", data)
 
+    def monitor_status(self, message=None):
+        label = self.output or ""
+        if self.output in self.monitors:
+            index = self.monitors.index(self.output) + 1
+            label = f"Monitor {index} of {len(self.monitors)} · {self.output}"
+        return {"outputs": self.monitors, "active": self.output, "label": label,
+                "message": message if message is not None else label}
+
     # -- from a viewer
     def on_message(self, channel, client, kind, payload):
         if kind == "I" and self.injector is not None:
@@ -2361,6 +2378,16 @@ class Session:
                     self.viewers[channel]["need_key"] = True
             if self.capture is not None:
                 self.capture.request_key()
+        elif kind == "D":
+            try:
+                request = json.loads(payload or b"{}")
+            except ValueError:
+                return
+            if not isinstance(request, dict):
+                return
+            with self.lock:
+                self.requested_output = (request.get("output"), channel.viewer_id)
+                self.next_monitor.set()
         elif kind == "W":
             threading.Thread(target=wake_screen, daemon=True).start()
         elif kind == "Z":
@@ -2404,6 +2431,7 @@ class Session:
         frame and carry on)."""
         restarts = collections.deque()
         checked = time.monotonic()
+        monitors_checked = checked
         while not self.ended:
             if time.monotonic() - checked > 2:
                 checked = time.monotonic()
@@ -2412,28 +2440,81 @@ class Session:
                     self.locked = locked
                     self.broadcast("L", {"locked": locked})
             capture = self.capture
-            if capture is None or not capture.broken.wait(1) or self.ended:
+            if capture is None:
+                return
+            switch = self.next_monitor.wait(1)
+            if not switch and not capture.broken.is_set() and time.monotonic() - monitors_checked < 5:
                 continue
-            now = time.monotonic()
-            while restarts and now - restarts[0] > 60:
-                restarts.popleft()
-            reason = capture.failed or "the screen capture stopped"
-            self.host.close_capture(capture, self.cast)
-            self.capture = self.cast = None
-            if len(restarts) >= 5:
-                self.kick(f"The screen capture keeps stopping: {reason}")
-                return
-            restarts.append(now)
-            log(f"capture stopped ({reason}); starting it again")
-            try:
-                self.capture, self.cast, _c = self.host.open_capture(self.conf, self, self.output)
-                self.capture.start_audio()
+            with self.host.session_lock:
+                if self.ended:
+                    return
+                import firox_monitors
                 with self.lock:
-                    for v in self.viewers.values():
-                        v["need_key"] = True
-            except Exception as e:
-                self.kick(f"The screen capture stopped: {e}")
-                return
+                    switch = self.next_monitor.is_set()
+                    requested, viewer_id = self.requested_output or (None, None)
+                    self.next_monitor.clear()
+                monitors_checked = time.monotonic()
+                outputs = firox_monitors.outputs()
+                names = sorted(o["name"] for o in outputs if o["enabled"])
+                changed = self.monitors != names
+                self.monitors = names
+                previous = self.output
+                target = previous if previous in names else firox_monitors.main_name(outputs)
+                if switch and requested is not None:
+                    if requested in names:
+                        target = requested
+                    else:
+                        self.broadcast("d", self.monitor_status(f"Monitor unavailable. Viewing {previous or 'shared screen'}"))
+                elif switch and previous in names:
+                    target = names[(names.index(previous) + 1) % len(names)]
+                if not capture.broken.is_set() and (not target or target == previous):
+                    if changed:
+                        self.broadcast("d", self.monitor_status())
+                    continue
+                now = time.monotonic()
+                while restarts and now - restarts[0] > 60:
+                    restarts.popleft()
+                if capture.broken.is_set():
+                    if len(restarts) >= 5:
+                        self.kick(f"The screen capture keeps stopping: {capture.failed}")
+                        return
+                    restarts.append(now)
+                if target != previous:
+                    self.broadcast("d", self.monitor_status(f"Switching to {target}…"))
+                failed_target = None
+                self.host.close_capture(capture, self.cast)
+                self.capture = self.cast = None
+                try:
+                    self.conf["quality"] = self.quality
+                    try:
+                        result = self.host.open_capture(self.conf, self, target)
+                    except Exception:
+                        if previous == target or previous not in names:
+                            raise
+                        log(f"couldn't share {target}; returning to {previous}")
+                        failed_target = target
+                        target = previous
+                        result = self.host.open_capture(self.conf, self, target)
+                    self.capture, self.cast, self.cursor = result
+                    self.output = target
+                    if self.injector:
+                        self.injector.geometry(target)
+                    self.audio = self.capture.start_audio()
+                    self.need_keys()
+                    if switch and not failed_target and target and viewer_id:
+                        try:
+                            preferences = _load(LAST_MONITOR, {})
+                            preferences[viewer_id] = target
+                            _save(LAST_MONITOR, preferences)
+                        except OSError as e:
+                            log(f"couldn't remember monitor: {e}")
+                    status = self.monitor_status()
+                    if failed_target:
+                        status["message"] = f"Couldn't share {failed_target}. Viewing {status['label']}"
+                    self.broadcast("d", status)
+                except Exception as e:
+                    self.kick(f"The screen capture stopped: {e}")
+                    return
 
 
 class Host:
@@ -2512,14 +2593,14 @@ class Host:
             return
         try:
             client = self.handshake(sock, address)
-            mode = self.choose_mode(sock, client) if client else None
+            mode = self.choose_mode(sock, client[0]) if client else None
         except (OSError, ValueError, EOFError) as e:
             log(f"{address}: {e}")
             client = mode = None
         if client is None or mode is None:
             sock.close()
             return
-        self.stream(sock, client, address, mode)
+        self.stream(sock, client[0], address, mode, viewer_id=client[1])
 
     def web_loop(self):
         while True:
@@ -2582,7 +2663,7 @@ class Host:
         ws = WebHandshake(sock, rest, self.fingerprint)
         try:
             client = self.handshake(ws, address)
-            mode = self.choose_mode(ws, client) if client else None
+            mode = self.choose_mode(ws, client[0]) if client else None
         except (OSError, ValueError, EOFError) as e:
             log(f"{address}: {e}")
             client = mode = None
@@ -2597,7 +2678,7 @@ class Host:
             log(f"{address}: {e}")
             self._refuse(ws, f"This computer can't stream to web browsers: {e}")
             return
-        self.stream(ws, f"{client} (web browser)", address, mode, channel=viewer)
+        self.stream(ws, f"{client[0]} (web browser)", address, mode, channel=viewer, viewer_id=client[1])
 
     def choose_mode(self, sock, client):
         """Someone is streaming already: ask whether to watch with them or
@@ -2639,7 +2720,7 @@ class Host:
                                                     and known["ssh_key"] in accepted_ssh_keys()):
             known = None                    # paired by a key that's no longer accepted
         if known:
-            return name                     # its name now (it may have been renamed)
+            return name, token_key(token)
         # An SSH key of yours instead of a PIN
         if hello.get("ssh") and self.conf.get("ssh_keys"):
             key = self.ssh_challenge(sock, name)
@@ -2682,7 +2763,7 @@ class Host:
         save_conf(self.conf)
         log(f"paired with {name} ({address})" + (f" by its SSH key {ssh_key_label(ssh_key)}" if ssh_key else ""))
         sock.sendall(frame("T", {"token": token}))
-        return name
+        return name, token_key(token)
 
     def ssh_challenge(self, sock, name):
         """Ask the other computer to sign a challenge with its SSH keys: the
@@ -2776,9 +2857,10 @@ class Host:
         if cast:
             cast.close()
 
-    def stream(self, sock, client, address, mode="join", channel=None):
+    def stream(self, sock, client, address, mode="join", channel=None, viewer_id=None):
         conf = load_conf()
         channel = channel or Channel(sock, None)
+        channel.viewer_id = viewer_id
         with self.session_lock:
             codecs = self.client_codecs.pop(id(sock), ["h264"])
         if not hasattr(channel, "codecs"):
@@ -2792,7 +2874,7 @@ class Host:
                 session = Session(self)
                 session.first_codecs = channel.codecs
                 try:
-                    session.start(conf)
+                    session.start(conf, viewer_id)
                 except Exception as e:
                     log(f"couldn't start: {e}")
                     session.stop()
@@ -3640,7 +3722,7 @@ def client_ui(address=None):
             css.load_from_data(b"eventbox { background-color: black; }")
             self.area.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.overlay.add(self.area)
-            hint = ("Ctrl+Alt+Shift+F full screen · Ctrl+Alt+Shift+↑/↓ picture quality · "
+            hint = ("Ctrl+Alt+Shift+D next monitor · Ctrl+Alt+Shift+F full screen · Ctrl+Alt+Shift+↑/↓ picture quality · "
                     "Ctrl+Alt+Shift+Q stop")
             if info.get("input"):
                 hint = "Click to capture the mouse, Ctrl+Alt+Shift+Z to release it · " + hint
@@ -3652,6 +3734,10 @@ def client_ui(address=None):
             for side in ("start", "end"):
                 getattr(self.hint, f"set_margin_{side}")(12)
             self.overlay.add_overlay(self.hint)
+            self.monitor_state = {}
+            self.menu_button = Gtk.Button(label="Viewer menu ▾", halign=Gtk.Align.END, valign=Gtk.Align.START)
+            self.menu_button.connect("clicked", self.viewer_menu)
+            self.overlay.add_overlay(self.menu_button)
             self.hint_timer = GLib.timeout_add_seconds(6, self.hide_hint)
             self.build_video(os.environ.get("FIROX_STREAM_SINK") or
                              ("gtkglsink" if Gst.ElementFactory.find("gtkglsink") else "gtksink"))
@@ -3684,6 +3770,42 @@ def client_ui(address=None):
                 GLib.timeout_add(1500, lambda: self.show_hint("Also watching: " + ", ".join(others), 5) or False)
             if info.get("locked"):
                 GLib.timeout_add(1500, lambda: self.set_locked(True) or False)
+
+        def viewer_menu(self, button):
+            self.release_all()
+            menu = Gtk.Menu()
+
+            def item(label, action):
+                entry = Gtk.MenuItem(label=label)
+                entry.connect("activate", lambda *_: action())
+                menu.append(entry)
+
+            outputs = self.monitor_state.get("outputs", [])
+            if len(outputs) > 1:
+                for name in outputs:
+                    mark = "✓ " if name == self.monitor_state.get("active") else ""
+                    item(mark + name, lambda n=name: self.channel.send("D", {"output": n}))
+                item("Next monitor    Ctrl+Alt+Shift+D", lambda: self.channel.send("D"))
+            item("Higher quality    Ctrl+Alt+Shift+↑", lambda: self.step_quality(1))
+            item("Lower quality    Ctrl+Alt+Shift+↓", lambda: self.step_quality(-1))
+            item("Toggle fullscreen    Ctrl+Alt+Shift+F", self.toggle_fullscreen)
+            item("Release mouse    Ctrl+Alt+Shift+Z", lambda: self.release_mouse(hint=True))
+            menu.attach_to_widget(button, None)
+            menu.connect("selection-done", lambda m: m.destroy())
+            menu.show_all()
+            menu.popup_at_widget(button, Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST, None)
+
+        def toggle_fullscreen(self):
+            self.release_all()
+            (self.unfullscreen if self.fullscreened else self.fullscreen)()
+            self.fullscreened = not self.fullscreened
+
+        def monitor_now(self, state):
+            self.monitor_state = state
+            self.menu_button.set_tooltip_text(state.get("label") or "Viewer menu")
+            if state.get("message") and not self.locked:
+                self.show_hint(state["message"], 4)
+            return False
 
         # -- playing
         def build_video(self, sink_name, codec=None):
@@ -3800,6 +3922,8 @@ def client_ui(address=None):
                 msg = json.loads(payload)
                 self.pads.rumble(int(msg.get("p", 0)), int(msg.get("lo", 0)) & 0xFFFF,
                                  int(msg.get("hi", 0)) & 0xFFFF, max(0, int(msg.get("ms", 0))))
+            elif kind == "d":
+                GLib.idle_add(self.monitor_now, json.loads(payload))
             elif kind == "z":
                 msg = json.loads(payload)
                 GLib.idle_add(self.quality_now, str(msg.get("quality", "")), str(msg.get("by") or ""))
@@ -4050,6 +4174,9 @@ def client_ui(address=None):
                 if key == Gdk.KEY_u:
                     self.ask_unlock()
                     return True
+                if key == Gdk.KEY_d:
+                    self.channel.send("D")
+                    return True
                 if key == Gdk.KEY_w:
                     self.channel.send("W")          # wake its screen (monitors off, screen saver)
                     self.show_hint("Waking that computer's screen", 2)
@@ -4069,9 +4196,7 @@ def client_ui(address=None):
                     self.step_quality(1 if key == Gdk.KEY_Up else -1)
                     return True
                 if key == Gdk.KEY_f:
-                    self.release_all()
-                    (self.unfullscreen if self.fullscreened else self.fullscreen)()
-                    self.fullscreened = not self.fullscreened
+                    self.toggle_fullscreen()
                     return True
             code = ev.hardware_keycode - 8          # evdev's numbering, as the host's virtual keyboard
             if 1 <= code <= 248:

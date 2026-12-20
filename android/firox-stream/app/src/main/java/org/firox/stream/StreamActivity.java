@@ -70,6 +70,8 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
     private int videoW = 1280, videoH = 720;
     private long lastKeyAsk;
     private boolean locked;
+    private JSONArray monitors = new JSONArray();
+    private String activeMonitor = "";
 
     private Gamepads pads;
     private final Set<Integer> downKeys = new HashSet<>();
@@ -278,6 +280,16 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
                         }
                         break;
                     }
+                    case 'd': {
+                        JSONObject status = m.json();
+                        ui.post(() -> {
+                            monitors = status.optJSONArray("outputs");
+                            activeMonitor = status.optString("active");
+                            String message = status.optString("message");
+                            if (!message.isEmpty()) showHint(message, 4);
+                        });
+                        break;
+                    }
                     case 'S': {
                         JSONObject msg = m.json();
                         String text = msg.has("joined") ? msg.optString("joined") + " joined"
@@ -446,10 +458,26 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
         if (Build.VERSION.SDK_INT >= 26) {
             m.getMenu().add(0, 2, 0, captured ? "Release the mouse" : "Capture the mouse (games)");
         }
+        if (monitors != null && monitors.length() > 1) {
+            android.view.SubMenu picker = m.getMenu().addSubMenu("Monitor · " + activeMonitor);
+            for (int i = 0; i < monitors.length(); i++) {
+                String name = monitors.optString(i);
+                picker.add(0, 100 + i, 0, name).setCheckable(true).setChecked(name.equals(activeMonitor));
+            }
+            m.getMenu().add(0, 6, 0, "Next monitor");
+        }
         m.getMenu().add(0, 3, 0, "Wake its screen");
         m.getMenu().add(0, 4, 0, "Unlock…");
         m.getMenu().add(0, 5, 0, "Disconnect");
         m.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() >= 100) {
+                try {
+                    send('D', new JSONObject().put("output", item.getTitle().toString()));
+                } catch (org.json.JSONException e) {
+                    showHint("Couldn’t select this monitor", 3);
+                }
+                return true;
+            }
             switch (item.getItemId()) {
                 case 1:
                     view.requestFocus();
@@ -458,6 +486,9 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
                     return true;
                 case 2:
                     toggleCapture();
+                    return true;
+                case 6:
+                    send('D', null);
                     return true;
                 case 3:
                     send('W', null);
