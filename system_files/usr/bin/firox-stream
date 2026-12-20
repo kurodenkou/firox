@@ -1383,13 +1383,14 @@ class Injector:
         self.rel = [0.0, 0.0]
         self.geometry(output)
 
-    def geometry(self, output):
+    def geometry(self, output, outputs=None):
         """Where the shared monitor sits in the desktop: the virtual mouse's
         range covers every monitor, as the compositor lays them out."""
         import firox_monitors
-        outs = [o for o in firox_monitors.outputs() if o["enabled"] and o["width"]]
-        self.map = (0.0, 0.0, 1.0, 1.0)
+        outs = [o for o in (firox_monitors.outputs() if outputs is None else outputs)
+                if o["enabled"] and o["width"] and o["height"]]
         if not outs:
+            self.map = (0.0, 0.0, 1.0, 1.0)
             return
         x0 = min(o["x"] for o in outs)
         y0 = min(o["y"] for o in outs)
@@ -2171,6 +2172,8 @@ class Session:
         self.locked = False
         self.ended = False
         self.output = None
+        self.cancelled = threading.Event()
+        self.startup_notice = None
         self.next_monitor = threading.Event()
         self.requested_output = None
         self.monitors = []
@@ -2216,8 +2219,17 @@ class Session:
         outputs = firox_monitors.outputs()
         self.monitors = sorted(o["name"] for o in outputs if o["enabled"])
         preferred = _load(LAST_MONITOR, {}).get(viewer_id)
-        self.output = preferred if preferred in self.monitors else firox_monitors.main_name(outputs)
-        self.capture, self.cast, self.cursor = self.host.open_capture(conf, self, self.output)
+        main = firox_monitors.main_name(outputs)
+        self.output = preferred if preferred in self.monitors else main
+        try:
+            result = self.host.open_capture(conf, self, self.output)
+        except (RuntimeError, PortalError):
+            if not main or self.output == main:
+                raise
+            result = self.host.open_capture(conf, self, main)
+            self.startup_notice = f"Couldn't share {self.output}. Viewing {main}"
+            self.output = main
+        self.capture, self.cast, self.cursor = result
         try:
             self.injector = Injector(self.output)
         except Exception as e:              # no /dev/uinput access: the picture only
@@ -2229,6 +2241,8 @@ class Session:
 
     def stop(self):
         self.ended = True
+        self.cancelled.set()
+        self.host.capture_ready.notify_all()
         self.host.close_capture(self.capture, self.cast)
         self.capture = self.cast = None
         if self.pads:
@@ -2251,7 +2265,8 @@ class Session:
         # The newcomer's decoder needs the stream headers and a key frame
         for kind, caps in (self.capture.caps if self.capture else {}).items():
             channel.send("K", {"kind": kind, "caps": caps})
-        channel.send("d", self.monitor_status())
+        channel.send("d", self.monitor_status(self.startup_notice))
+        self.startup_notice = None
         channel.send("z", {"quality": self.quality})
         if self.capture:
             self.capture.request_key()
@@ -2468,6 +2483,8 @@ class Session:
                 elif switch and previous in names:
                     target = names[(names.index(previous) + 1) % len(names)]
                 if not capture.broken.is_set() and (not target or target == previous):
+                    if self.injector and previous in names:
+                        self.injector.geometry(previous, outputs)
                     if changed:
                         self.broadcast("d", self.monitor_status())
                     continue
@@ -2482,20 +2499,26 @@ class Session:
                 if target != previous:
                     self.broadcast("d", self.monitor_status(f"Switching to {target}…"))
                 failed_target = None
-                self.host.close_capture(capture, self.cast)
+                old_cast = self.cast
                 self.capture = self.cast = None
+                self.conf["quality"] = self.quality
+            try:
+                self.host.close_capture(capture, old_cast)
                 try:
-                    self.conf["quality"] = self.quality
-                    try:
-                        result = self.host.open_capture(self.conf, self, target)
-                    except Exception:
-                        if previous == target or previous not in names:
-                            raise
-                        log(f"couldn't share {target}; returning to {previous}")
-                        failed_target = target
-                        target = previous
-                        result = self.host.open_capture(self.conf, self, target)
+                    result = self.host.open_capture(self.conf, self, target)
+                except Exception:
+                    if self.ended or previous == target or previous not in names:
+                        raise
+                    log(f"couldn't share {target}; returning to {previous}")
+                    failed_target = target
+                    target = previous
+                    result = self.host.open_capture(self.conf, self, target)
+                with self.host.session_lock:
+                    if self.ended:
+                        self.host.close_capture(*result[:2])
+                        return
                     self.capture, self.cast, self.cursor = result
+                    self.host.capture_ready.notify_all()
                     self.output = target
                     if self.injector:
                         self.injector.geometry(target)
@@ -2512,9 +2535,11 @@ class Session:
                     if failed_target:
                         status["message"] = f"Couldn't share {failed_target}. Viewing {status['label']}"
                     self.broadcast("d", status)
-                except Exception as e:
-                    self.kick(f"The screen capture stopped: {e}")
-                    return
+            except Exception as e:
+                with self.host.session_lock:
+                    if not self.ended:
+                        self.kick(f"The screen capture stopped: {e}")
+                return
 
 
 class Host:
@@ -2536,6 +2561,8 @@ class Host:
         self.session = None                 # everyone watching shares one Session
         self.client_codecs = {}             # id(socket) -> what that viewer can decode (its hello)
         self.session_lock = threading.RLock()
+        self.capture_ready = threading.Condition(self.session_lock)
+        self.portal_lock = threading.Lock()
         self.pin_dialog = None
         self.publisher = None
         self.name = computer_name()
@@ -2787,6 +2814,12 @@ class Host:
         return None
 
     def open_capture(self, conf, channel, output):
+        with self.portal_lock:
+            if channel.closed:
+                raise RuntimeError("stream ended")
+            return self._open_capture(conf, channel, output)
+
+    def _open_capture(self, conf, channel, output):
         """Share the screen and start encoding it: (capture, portal session,
         cursor drawn in). xdg-desktop-portal-wlr sometimes drops a capture
         as it starts (it asks the compositor for a second frame while one is
@@ -2797,6 +2830,8 @@ class Host:
             reset_portal()
         cancels = 0
         for attempt in range(1, 6):
+            if channel.closed:
+                raise RuntimeError("stream ended")
             cast = source = capture = None
             cursor = False
             try:
@@ -2808,6 +2843,8 @@ class Host:
                             fh.write(output + "\n")
                     fd, node, cursor = cast.start()
                     source = (fd, node)
+                if channel.closed:
+                    raise RuntimeError("stream ended")
                 capture = Capture(conf, channel, source)
                 capture.start_video()
                 # the portal's slip comes in the first moments
@@ -2846,7 +2883,8 @@ class Host:
                     raise
                 log(f"capture attempt {attempt} failed ({e}); trying again")
                 reset_portal()
-                time.sleep(1 if cancelled else 3)
+                if channel.cancelled.wait(1 if cancelled else 3):
+                    raise RuntimeError("stream ended") from e
 
     @staticmethod
     def close_capture(capture, cast):
@@ -2866,6 +2904,8 @@ class Host:
         if not hasattr(channel, "codecs"):
             channel.codecs = codecs
         with self.session_lock:
+            self.capture_ready.wait_for(lambda: self.session is None or self.session.ended
+                                        or self.session.capture is not None)
             session = self.session
             if mode == "takeover" and session is not None and not session.ended:
                 log(f"{client} ({address}) takes over from {', '.join(session.names())}")
