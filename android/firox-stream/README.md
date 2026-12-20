@@ -46,8 +46,9 @@ as it is (allow installing from unknown sources).
 
 In the Firox Stream server window, choose **Get Android app…**. **Save APK…**
 copies the bundled installer for USB or offline transfer. With streaming and
-web browsers enabled, the same dialog shows download addresses for phones on
-the local network. The host's browser landing page also links to the APK.
+web browsers enabled, scan the QR code in the dialog with a phone on the same
+network. If the host has several network addresses, select the one the phone
+can reach to update the code. The host's browser landing page also links to the APK.
 
 The image bundles the signed release at
 `system_files/usr/share/firox/stream-web/firox-stream.apk`. When updating it,

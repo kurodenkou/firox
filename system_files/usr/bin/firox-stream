@@ -3251,6 +3251,39 @@ def web_addresses(conf=None):
     return out
 
 
+def android_download_picker(conf):
+    from gi.repository import GdkPixbuf, GLib, Gtk
+    import qrcode
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    box.add(Gtk.Label(label="Scan with your Android phone on the same network:", xalign=0))
+    image = Gtk.Image()
+    image.get_accessible().set_name("Android app download QR code")
+    box.add(image)
+    picker = Gtk.ComboBoxText.new_with_entry()
+    picker.get_child().set_editable(False)
+    picker.set_tooltip_text("Choose the address your phone can reach")
+    urls = [base + ANDROID_APK for base in web_addresses(conf)]
+    for url in urls:
+        picker.append_text(url)
+    picker.get_child().set_width_chars(min(60, max(map(len, urls))))
+
+    def show_code(combo):
+        url = combo.get_active_text()
+        if url:
+            qr = qrcode.QRCode(box_size=6, border=4)
+            qr.add_data(url)
+            pixels = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+            image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_bytes(
+                GLib.Bytes.new(pixels.tobytes()), GdkPixbuf.Colorspace.RGB, False, 8,
+                pixels.width, pixels.height, pixels.width * 3))
+
+    picker.connect("changed", show_code)
+    picker.set_active(1 if len(urls) > 1 else 0)  # Prefer a LAN IP over multicast DNS on phones.
+    box.add(picker)
+    return box
+
+
 def daemon_running():
     return subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "firox-stream daemon"],
                           stdout=subprocess.DEVNULL).returncode == 0
@@ -4402,10 +4435,11 @@ def client_ui(address=None):
             area.set_spacing(8)
             conf = load_conf()
             if conf.get("enabled") and conf.get("web") and not policy_forbids():
-                area.add(Gtk.Label(label="Open this address on your Android device on the same network:",
-                                   xalign=0, wrap=True))
-                for url in web_addresses(conf):
-                    area.add(Gtk.Label(label=url + ANDROID_APK, selectable=True, xalign=0))
+                try:
+                    area.add(android_download_picker(conf))
+                except ImportError:  # Allow manual downloads on older host images.
+                    for url in web_addresses(conf):
+                        area.add(Gtk.Label(label=url + ANDROID_APK, selectable=True, xalign=0))
             else:
                 area.add(Gtk.Label(label="Save the APK to transfer it to your Android device. "
                                    "For a download link on your network, enable streaming and web browsers.",
