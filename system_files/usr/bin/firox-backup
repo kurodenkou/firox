@@ -464,6 +464,17 @@ def restore_item(src, dst, cancelled):
     return True
 
 
+def temporary_restore(src, runtime):
+    folder = tempfile.mkdtemp(prefix="firox-test-restore-", dir=runtime)
+    dst = os.path.join(folder, os.path.basename(src))
+    try:
+        restore_item(src, dst, threading.Event())
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return dst
+
+
 def restore_preview(args):
     preview = subprocess.run(args[:2] + ["--dry-run", "--out-format=%i %n"] + args[2:],
                              capture_output=True, text=True, errors="replace")
@@ -898,7 +909,9 @@ def ui(page=None):
             b_sel = Gtk.Button(label="Restore selected")
             b_sel.get_style_context().add_class("suggested-action")
             b_sel.connect("clicked", lambda _b: self.restore_selected())
-            for b in (b_open, b_all, b_sel):
+            b_test = Gtk.Button(label="Test restore…")
+            b_test.connect("clicked", self.test_restore)
+            for b in (b_open, b_test, b_all, b_sel):
                 row.pack_start(b, False, False, 0)
             outer.pack_start(row, False, False, 0)
             self.current = None
@@ -938,6 +951,44 @@ def ui(page=None):
                 self.files.remove(child)
             self.fill(it, self.files[it][2])
             self.fv.expand_row(path, False)
+
+        def test_restore(self, _button):
+            model, paths = self.fv.get_selection().get_selected_rows()
+            src = model[paths[0]][2] if len(paths) == 1 else None
+            if not src or os.path.islink(src) or not os.path.isfile(src):
+                self.status.set_text("Select one regular file from the backup to test.")
+                return
+            self.status.set_text("Restoring a temporary copy…")
+            self.set_sensitive(False)
+
+            def work():
+                try:
+                    dst = temporary_restore(src, GLib.get_user_runtime_dir())
+                    GLib.idle_add(self.test_ready, dst, "")
+                except OSError as err:
+                    GLib.idle_add(self.test_ready, None, str(err))
+            threading.Thread(target=work, daemon=True).start()
+
+        def test_ready(self, dst, error):
+            if not self.get_visible():
+                return False
+            self.set_sensitive(True)
+            if error:
+                self.status.set_text(f"Test restore failed: {error}")
+                return False
+            self.status.set_text("Test restore succeeded.")
+            dlg = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
+                                    text="Test copy restored")
+            dlg.format_secondary_text(f"{dst}\n\nThe temporary copy is available for this login.")
+            dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+            dlg.add_button("Open copy", 1)
+            if dlg.run() == 1:
+                try:
+                    Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(dst).get_uri(), None)
+                except GLib.Error as err:
+                    self.status.set_text(str(err))
+            dlg.destroy()
+            return False
 
         def restore_selected(self):
             model, paths = self.fv.get_selection().get_selected_rows()

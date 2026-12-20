@@ -157,5 +157,7 @@ class Transfers(unittest.TestCase):
     def test_explorer_reports_no_job(self):
         window, done = Mock(), Mock()
         window.current = Gio.File.new_for_path(str(self.root))
+        window.recent_transfers = []
         Explorer.transfer(window, [self.src.as_uri()], move=True, completed=done)
         done.assert_called_once_with(False)
+        self.assertEqual(window.recent_transfers, [(None, str(self.root), [str(self.src)])])

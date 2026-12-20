@@ -45,7 +45,7 @@ case "$verb" in
         fi
         terminal "Install Bazaar" ujust install-app-store
         ;;
-    update)     terminal "System Update" ujust update ;;
+    update)     exec firox-updates window ;;
     android)
         if waydroid_ready; then
             exec waydroid show-full-ui

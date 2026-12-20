@@ -36,6 +36,7 @@ and a pointer held in part of the screen.
 A user-written ~/.config/kanshi/config (without the Firox header) is left alone.
 """
 
+import fcntl
 import glob
 import json
 import os
@@ -422,9 +423,116 @@ def apply_main():
     return 0
 
 
+def live_layout():
+    return {o["name"]: snapshot(o) for o in outputs()}
+
+
+def revert_layout(previous, connected):
+    args = []
+    for name, s in previous.items():
+        if name not in connected:
+            continue
+        current = connected[name]
+        if s == current:
+            continue
+        args.extend(["--output", name])
+        if not s["enabled"]:
+            args.append("--off")
+            continue
+        args.append("--on")
+        if "width" in s and any(s.get(k) != current.get(k) for k in ("width", "height", "refresh")):
+            mode = f"{s['width']}x{s['height']}"
+            if s["refresh"] > 0:
+                mode += f"@{s['refresh']:.3f}Hz"
+            args.extend(["--custom-mode" if s.get("custom") else "--mode", mode])
+        if s.get("adaptive_sync") != current.get("adaptive_sync") and "adaptive_sync" in s:
+            args.extend(["--adaptive-sync", "enabled" if s["adaptive_sync"] else "disabled"])
+        args.extend(["--pos", f"{s['x']},{s['y']}", "--scale", str(s["scale"]),
+                     "--transform", s["transform"]])
+    return not args or wlr_randr(args)
+
+
+def confirm_layout():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import Gdk, Gtk, GtkLayerShell
+
+    kept = False
+    def keep(_button):
+        nonlocal kept
+        kept = True
+        Gtk.main_quit()
+
+    display = Gdk.Display.get_default()
+    windows = []
+    for index in range(display.get_n_monitors()):
+        win = Gtk.Window()
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_monitor(win, display.get_monitor(index))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=16)
+        box.add(Gtk.Label(label="Keep this display layout? It will revert in 15 seconds."))
+        yes = Gtk.Button(label="Keep changes")
+        yes.connect("clicked", keep)
+        box.add(yes)
+        no = Gtk.Button(label="Revert now")
+        no.connect("clicked", lambda *_: Gtk.main_quit())
+        box.add(no)
+        win.add(box)
+        win.show_all()
+        windows.append(win)
+    if windows:
+        Gtk.main()
+    return 0 if kept else 1
+
+
+def edit_layout(args):
+    os.makedirs(RUNTIME, exist_ok=True)
+    with open(os.path.join(RUNTIME, "display-editor.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            notify("Display settings are already open")
+            return 1
+        previous = live_layout()
+        editor = subprocess.Popen(["wdisplays", *args])
+        try:
+            while True:
+                exited = editor.poll() is not None
+                current = live_layout()
+                if current.keys() != previous.keys():
+                    # Hotplug establishes a new baseline for this monitor set.
+                    previous = current
+                elif current != previous:
+                    try:
+                        kept = subprocess.run([sys.argv[0], "confirm-layout"], timeout=15).returncode == 0
+                    except subprocess.TimeoutExpired:
+                        kept = False
+                    latest = live_layout()
+                    if kept and current == latest:
+                        previous = current
+                    elif not revert_layout(previous, latest):
+                        notify("Could not restore the previous display layout")
+                        return 1
+                    else:
+                        previous = live_layout()
+                if exited:
+                    return save() if editor.returncode == 0 else editor.returncode
+                time.sleep(0.4)
+        finally:
+            if editor.poll() is None:
+                editor.terminate()
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     cmd = args[0] if args else "save"
+    if cmd == "edit":
+        return edit_layout(sys.argv[2:])
+    if cmd == "confirm-layout":
+        return confirm_layout()
     if cmd == "save":
         return save()
     if cmd == "restore":

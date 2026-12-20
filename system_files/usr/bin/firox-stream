@@ -95,6 +95,7 @@ import base64
 import collections
 import errno
 import hashlib
+import http.client
 import hmac
 import json
 import os
@@ -2554,6 +2555,7 @@ class Host:
         from gi.repository import GLib, Gtk
         self.GLib, self.Gtk = GLib, Gtk
         self.conf = load_conf()
+        self.last_apk_request = None
         self.port = int(os.environ.get("FIROX_STREAM_PORT") or self.conf.get("port") or PORT)
         cert, key, self.fingerprint = ensure_cert()
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -2689,6 +2691,8 @@ class Host:
                     attachment = (f'Content-Disposition: attachment; filename="{ANDROID_APK}"\r\n'
                                   if name == ANDROID_APK else "")
                     http_reply(sock, "200 OK", body, ctype, attachment, length)
+                    if name == ANDROID_APK and method == "GET":
+                        self.last_apk_request = (time.time(), address)
         except (OSError, ValueError, EOFError) as e:
             log(f"{address}: web: {e}")
         try:
@@ -2991,7 +2995,11 @@ class Host:
                     cmd = conn.recv(256).decode(errors="replace").strip()
                     if cmd == "kick":
                         self.kick_all()
-                    conn.sendall(json.dumps({"viewers": self.viewers()}).encode())
+                    if cmd == "connection-test":
+                        reply = {"port": self.server.getsockname()[1], "download": self.last_apk_request}
+                    else:
+                        reply = {"viewers": self.viewers()}
+                    conn.sendall(json.dumps(reply).encode())
                 except OSError:
                     pass
 
@@ -3249,6 +3257,33 @@ def web_addresses(conf=None):
         ips = []
     out += [f"https://{ip}:{port}/" for ip in ips if ip.count(".") == 3][:2]
     return out
+
+
+def connection_report(conf):
+    status = control("connection-test") or {}
+    port = status.get("port")
+    lines = [f"Stream server listening on TCP {port}" if port else "Stream server is not responding"]
+    if not conf.get("web"):
+        lines.append("Enable web browsers to download the APK from a phone.")
+    else:
+        conn = None
+        try:
+            # Trust this host's own certificate; the loopback address need not be in its names.
+            ctx = ssl.create_default_context(cafile=os.path.join(CERT_DIR, "cert.pem"))
+            ctx.check_hostname = False
+            conn = http.client.HTTPSConnection("127.0.0.1", int(conf.get("web_port") or WEB_PORT),
+                                               timeout=3, context=ctx)
+            conn.request("HEAD", "/" + ANDROID_APK)
+            reply = conn.getresponse()
+            available = (reply.status == 200 and reply.getheader("Content-Type") ==
+                         "application/vnd.android.package-archive" and int(reply.getheader("Content-Length", 0)) > 0)
+            lines.append("APK available over local HTTPS" if available else f"APK unavailable (HTTP {reply.status})")
+        except (OSError, ValueError, http.client.HTTPException) as err:
+            lines.append(f"Local APK check failed: {err}")
+        finally:
+            if conn:
+                conn.close()
+    return "\n".join(lines)
 
 
 def android_download_picker(conf):
@@ -4416,11 +4451,55 @@ def client_ui(address=None):
             android = Gtk.Button(label="Get Android app…")
             android.connect("clicked", self.android_app)
             buttons.add(android)
+            test = Gtk.Button(label="Test connection…")
+            test.connect("clicked", self.test_connection)
+            buttons.add(test)
             box.add(buttons)
             self.update_note()
             self.refresh()
             self.update_watching()
             GLib.timeout_add_seconds(3, self.update_watching)
+
+        def test_connection(self, _button):
+            conf = load_conf()
+            dlg = Gtk.Dialog(title="Test Stream connection", transient_for=self, modal=True)
+            dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+            area = dlg.get_content_area()
+            area.set_border_width(12)
+            area.set_spacing(8)
+            report = Gtk.Label(label="Checking the server…", xalign=0, wrap=True, max_width_chars=65)
+            area.add(report)
+            active = threading.Event()
+            start = time.time()
+            if conf.get("enabled") and conf.get("web") and not policy_forbids():
+                try:
+                    area.add(android_download_picker(conf))
+                except ImportError:
+                    area.add(Gtk.Label(label=web_addresses(conf)[0] + ANDROID_APK, selectable=True))
+                remote = Gtk.Label(label=f"Waiting for a device to download the APK. If it cannot connect, "
+                                   f"check the address and inbound TCP port {conf.get('web_port') or WEB_PORT}.",
+                                   xalign=0, wrap=True, max_width_chars=65)
+                area.add(remote)
+            else:
+                remote = None
+
+            def update(label, message):
+                if not active.is_set():
+                    label.set_text(message)
+                return False
+
+            def check():
+                GLib.idle_add(update, report, connection_report(conf))
+                while remote is not None and not active.wait(1):
+                    seen = (control("connection-test") or {}).get("download")
+                    if seen and seen[0] >= start:
+                        GLib.idle_add(update, remote, f"APK download served to {seen[1]}.")
+                        break
+            threading.Thread(target=check, daemon=True).start()
+            dlg.show_all()
+            dlg.run()
+            active.set()
+            dlg.destroy()
 
         def android_app(self, _button):
             apk = os.path.join(WEB_DIR, ANDROID_APK)

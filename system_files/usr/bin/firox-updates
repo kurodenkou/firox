@@ -5,6 +5,7 @@ firox-updates: tell the user when an update is ready and what changed.
 Firox Linux downloads updates in the background (rpm-ostreed-automatic,
 policy "stage"); they take effect at the next restart. This shows that:
 
+    firox-updates window      System Update window, with versions and update actions
     firox-updates status      JSON for the taskbar icon (waybar): an icon
                               appears when an update is waiting for a restart,
                               and a notification is sent once per update
@@ -22,9 +23,11 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "firox")
 NOTIFIED = os.path.join(STATE, "update-notified")      # checksum of the staged update we told about
+REMINDER = os.path.join(STATE, "update-reminder")
 LAST_BOOTED = os.path.join(STATE, "last-booted-version")
 NVIDIA_HINT = os.path.join(STATE, "nvidia-hint")        # image we suggested the NVIDIA one for
 ICON = ""   # Font Awesome "arrows-rotate"
@@ -97,7 +100,13 @@ def status():
                    "Click to restart. Right-click to see what's new.",
     }))
     key = pending.get("checksum") or new
-    if read(NOTIFIED) != key:
+    try:
+        reminder = json.loads(read(REMINDER) or "{}")
+        due = reminder.get("update") == key and time.time() >= reminder["after"]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        due = False
+    if due or read(NOTIFIED) != key:
+        write(REMINDER, "{}")
         write(NOTIFIED, key)
         detached([sys.argv[0], "_notify-pending", new])
 
@@ -123,12 +132,11 @@ def diff_text(old, new):
     return r.stdout.strip()
 
 
-def whatsnew():
+def whatsnew(manage=False):
     booted, pending, previous = state()
     if pending is not None:
-        title = "Update ready to install"
-        intro = (f"Firox Linux {version(pending)} has been downloaded and will be installed when you "
-                 f"restart (you're on {version(booted)}).")
+        title = "Update ready after restart"
+        intro = f"Running now: {version(booted)}\nReady after restart: {version(pending)}"
         text = diff_text(booted, pending)
     elif previous is not None and booted is not None:
         title = "What's new"
@@ -138,10 +146,10 @@ def whatsnew():
         title = "What's new"
         intro = f"You're on Firox Linux {version(booted) or 'an unknown version'}. No earlier version to compare with."
         text = ""
-    show_window(title, intro, text or "The list of changed packages isn't available.", pending is not None)
+    show_window("System Update" if manage else title, intro, text or "The list of changed packages isn't available.", pending, manage)
 
 
-def show_window(title, intro, text, can_restart):
+def show_window(title, intro, text, pending, manage):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk
@@ -149,8 +157,11 @@ def show_window(title, intro, text, can_restart):
     win = Gtk.Dialog(title=title)
     win.set_default_size(560, 480)
     win.set_icon_name("system-software-update")
-    if can_restart:
+    if manage:
+        win.add_button("Run system update", 3)
+    if pending:
         win.add_button("Restart now", 1)
+        win.add_button("Remind me in 1 hour", 2)
     win.add_button("Close", Gtk.ResponseType.CLOSE)
     box = win.get_content_area()
     box.set_spacing(10)
@@ -170,8 +181,16 @@ def show_window(title, intro, text, can_restart):
     scroll.add(view)
     box.pack_start(scroll, True, True, 0)
     win.show_all()
-    if win.run() == 1:
-        restart()
+    response = win.run()
+    if response == 1:
+        detached(["systemctl", "reboot"])
+    elif response == 2:
+        key = pending.get("checksum") or version(pending)
+        write(NOTIFIED, key)
+        write(REMINDER, json.dumps({"update": key,
+                                    "after": time.time() + 3600}))
+    elif response == 3:
+        detached(["firox-terminal", "-T", "System Update", "-x", "ujust", "update"])
     win.destroy()
 
 
@@ -230,8 +249,8 @@ def main(argv):
         nvidia_notify()
     elif cmd == "restart":
         restart()
-    elif cmd == "whatsnew":
-        whatsnew()
+    elif cmd in ("whatsnew", "window"):
+        whatsnew(manage=cmd == "window")
     elif cmd == "login":
         login()
     elif cmd == "check":

@@ -278,6 +278,8 @@ class Job:
         self.done_bytes = 0                  # in the steps finished so far
         self.current_bytes = 0               # in the current step's target
         self.current_target = None
+        self.not_started = []
+        self.started_steps = 0
         self.step_index = 0
         self.step_label = title + "…"
         self.auto_close = False
@@ -383,6 +385,7 @@ class Job:
             if self.cancelled:
                 break
             label, argv = step[0], step[1]
+            self.started_steps = i + 1
             self.step_index = i
             self.step_label = f"{label} ({i + 1} of {len(steps)})" if len(steps) > 1 else label
             self.current_bytes = 0
@@ -407,6 +410,8 @@ class Job:
             self.current_target = None
             if sizes is not None:
                 self.done_bytes += sizes[i]
+        if self.cancelled:
+            self.not_started = [step[0] for step in steps[self.started_steps:]]
         self.steps = None
         self.finished = True
         GLib.idle_add(self.finish)
@@ -657,6 +662,7 @@ class Explorer(Gtk.ApplicationWindow):
         self.page_tabs = {}             # notebook page -> Tab
         self.tab = None                 # the tab being worked on (see in_tab)
         self.active = None              # the tab on show
+        self.recent_transfers = []
         self.settings = read_settings()
         self.show_hidden = self.flag("hidden")
         self.cut_uris = set()
@@ -1809,10 +1815,73 @@ class Explorer(Gtk.ApplicationWindow):
                 completed(False)
             error_box(self, "Can't put files here", str(err))
             return
+        job = None
         if steps:
-            Job(self, "Moving files" if move else "Copying files", steps, self.update_status, completed)
+            job = Job(self, "Moving files" if move else "Copying files", steps, self.update_status, completed)
         elif completed:
             completed(False)
+        sources = {step[2] for step in steps}
+        skipped = []
+        if move:
+            for uri in dict.fromkeys(uris):
+                source = Gio.File.new_for_uri(uri)
+                if source.get_path() not in sources:
+                    skipped.append(source.get_parse_name())
+        if job or skipped:
+            destination = local_path(folder or self.current)
+            self.recent_transfers.insert(0, (job, destination, skipped))
+            del self.recent_transfers[12:]
+
+    def show_recent_transfers(self):
+        dlg = Gtk.Dialog(title="Recent file operations", transient_for=self, modal=False)
+        dlg.set_default_size(540, 340)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.add_button("Open destination", 1)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        picker = Gtk.ComboBoxText()
+        entries = self.recent_transfers[:]
+        for job, dest, _ in entries:
+            picker.append_text(f"{job.title if job else 'Moving files'} → {dest}")
+        picker.set_active(0)
+        box.add(picker)
+        info = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.add(info)
+        box.add(scroll)
+
+        def refresh():
+            job, dest, skipped = entries[picker.get_active()]
+            if job is None:
+                state = "Skipped"
+            elif job.cancelled:
+                state = "Cancelled"
+            elif job.finished:
+                state = "Finished with problems" if job.failed or job.errors else "Complete"
+            elif job.total:
+                state = f"{min(100, (job.done_bytes + job.current_bytes) * 100 // job.total)}% · {job.step_label}"
+            else:
+                state = job.step_label
+            lines = [state, dest] + ["Skipped (already here): " + path for path in skipped]
+            if job and job.cancelled:
+                lines.extend("Not started: " + item for item in job.not_started)
+            if job:
+                lines.extend(job.errors + job.notes)
+            info.get_buffer().set_text("\n".join(lines))
+            return True
+
+        def response(_dlg, result):
+            if result == 1:
+                self.navigate(entries[picker.get_active()][1])
+            dlg.destroy()
+
+        refresh()
+        timer = GLib.timeout_add(500, refresh)
+        dlg.connect("destroy", lambda *_: GLib.source_remove(timer))
+        dlg.connect("response", response)
+        dlg.set_destroy_with_parent(True)
+        dlg.show_all()
 
     def copy(self, cut):
         uris = [r[C_URI] for r in self.selected_rows()]
@@ -2158,6 +2227,7 @@ class Explorer(Gtk.ApplicationWindow):
     def fill_tools(self, menu):
         conns = firox_mounts.load()
         mounted = [c for c in conns if firox_mounts.is_mounted(c)]
+        self.menu_item(menu, "Recent file _operations…", self.show_recent_transfers, bool(self.recent_transfers))
         self.menu_item(menu, "_Find Files…", self.find_files, accel="<Control><Shift>f")
         menu.append(Gtk.SeparatorMenuItem())
         self.menu_item(menu, "_Connect to Server…", self.add_connection)
