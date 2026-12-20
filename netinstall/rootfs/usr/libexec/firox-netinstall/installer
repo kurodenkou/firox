@@ -438,32 +438,30 @@ def install(image, d):
 
 def finish(d):
     """Leave the flag for first-time setup, labelled for SELinux, and a copy of the log."""
-    root = None
-    for c in partitions(d["path"]) or []:
-        # (blkid -p reads the partition itself, in case udev hasn't caught up)
-        fs = c.get("fstype") or run(["blkid", "-p", "-o", "value", "-s", "TYPE", c["path"]], check=False).stdout.strip()
-        if fs in ("btrfs", "xfs", "ext4"):
-            root = c["path"]
-            break
-    if not root:
-        raise RuntimeError("Couldn't find the new system's partition.")
     os.makedirs(TARGET, exist_ok=True)
-    run(["mount", root, TARGET])
-    try:
-        stateroots = glob.glob(os.path.join(TARGET, "ostree/deploy/*"))
-        if not stateroots:
-            raise RuntimeError("The new system has no deployment.")
-        sr = stateroots[0]
-        var = os.path.join(sr, "var")
-        os.makedirs(os.path.join(var, "lib/firox"), exist_ok=True)
-        open(os.path.join(var, "lib/firox/oobe"), "w").close()
-        os.makedirs(os.path.join(var, "log"), exist_ok=True)
-        shutil.copy(LOG, os.path.join(var, "log/firox-install.log"))
-        deploy = next((p for p in sorted(glob.glob(os.path.join(sr, "deploy/*.0"))) if os.path.isdir(p)), None)
-        if deploy:
+    for part in partitions(d["path"]) or []:
+        path = part["path"]
+        fs = part.get("fstype") or run(["blkid", "-p", "-o", "value", "-s", "TYPE", path],
+                                      check=False).stdout.strip()
+        if fs not in ("btrfs", "xfs", "ext4"):
+            continue
+        if run(["mount", path, TARGET], check=False).returncode:
+            continue
+        try:
+            deployments = sorted(glob.glob(os.path.join(TARGET, "ostree/deploy/*/deploy/*.0")))
+            deploy = next((p for p in deployments if os.path.isdir(p)), None)
+            if not deploy:
+                continue
+            var = os.path.join(os.path.dirname(os.path.dirname(deploy)), "var")
+            os.makedirs(os.path.join(var, "lib/firox"), exist_ok=True)
+            open(os.path.join(var, "lib/firox/oobe"), "w").close()
+            os.makedirs(os.path.join(var, "log"), exist_ok=True)
+            shutil.copy(LOG, os.path.join(var, "log/firox-install.log"))
             label(deploy, var)
-    finally:
-        run(["umount", "-R", TARGET], check=False)
+            return
+        finally:
+            run(["umount", "-R", TARGET])
+    raise RuntimeError("Couldn't find the installed OSTree deployment on the target disk.")
 
 
 def label(deploy, var):

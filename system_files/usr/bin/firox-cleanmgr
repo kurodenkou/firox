@@ -397,9 +397,13 @@ def cleanup_results(todo, progress):
         start = before[it.key]
         freed = max(0, start - remaining) if start is not None and remaining is not None and min(start, remaining) >= 0 else None
         note = errors.get(it.key, "")
-        retry = bool(note) or remaining not in (0, None)
+        estimated = it.key == "journal"
+        retry = bool(note) or (not estimated and remaining not in (0, None))
         amount = f"{human(freed)} removed" if freed is not None else "Size unavailable"
         left = f"{human(remaining)} remaining" if remaining is not None and remaining >= 0 else ""
+        if estimated:
+            left = ""
+            amount = "Vacuum completed" if not note else ""
         results.append((it, " · ".join(filter(None, (amount, left, note))), retry))
     return results
 

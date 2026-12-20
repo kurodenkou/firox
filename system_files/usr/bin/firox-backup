@@ -34,6 +34,7 @@ folders are left out.
 Settings: ~/.config/firox/backup.conf. State: ~/.local/state/firox/backup.json.
 """
 
+import ctypes
 import fcntl
 import json
 import os
@@ -150,6 +151,15 @@ def target_root(dest):
     return os.path.join(dest, TOP, machine())
 
 
+def mount_identity(path):
+    result = subprocess.run(["findmnt", "--json", "--target", path, "--output", "UUID,SOURCE,TARGET"],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return "", ""
+    entry = json.loads(result.stdout)["filesystems"][0]
+    return entry["target"], entry.get("uuid") or entry["source"]
+
+
 def destination_problem(conf, mount=False):
     dest = conf.get("DEST")
     if not dest:
@@ -163,6 +173,10 @@ def destination_problem(conf, mount=False):
     if not os.path.isdir(dest):
         return "Disconnected or missing"
     try:
+        if conf.get("DEST_VOLUME"):
+            mountpoint, identity = mount_identity(dest)
+            if (mountpoint, identity) != (conf.get("DEST_MOUNT"), conf["DEST_VOLUME"]):
+                return "Configured volume is not mounted here"
         st = os.statvfs(dest)
         if st.f_flag & os.ST_RDONLY:
             return "Read-only filesystem"
@@ -177,20 +191,15 @@ def destination_problem(conf, mount=False):
 
 
 def can_hardlink(root):
-    a, b = os.path.join(root, ".linktest-a"), os.path.join(root, ".linktest-b")
     try:
-        with open(a, "w") as fh:
-            fh.write("x")
-        os.link(a, b)
-        return True
+        with tempfile.TemporaryDirectory(dir=root) as probe:
+            source = os.path.join(probe, "source")
+            with open(source, "xb"):
+                pass
+            os.link(source, os.path.join(probe, "link"))
+            return True
     except OSError:
         return False
-    finally:
-        for p in (a, b):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
 
 
 def snapshots(root):
@@ -428,6 +437,32 @@ def restore_target(src, snapshot, reserved):
             dst = f"{base} (restored {n}){ext}"
             n += 1
     return dst
+
+def restore_item(src, dst, cancelled):
+    """Stage one complete item, then publish it atomically without replacing a collision."""
+    parent = os.path.dirname(dst)
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".firox-restore-") as stage:
+        staged = os.path.join(stage, "item")
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(["rsync", "-a", "--", src, staged], stderr=errors) as proc:
+                while proc.poll() is None:
+                    if cancelled.wait(0.1):
+                        proc.terminate()
+                        proc.wait()
+                        return False
+                if proc.returncode:
+                    errors.seek(0)
+                    raise OSError(errors.read().decode(errors="replace").strip() or "Copy failed")
+        if cancelled.is_set():
+            return False
+        # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE) works for directories too.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(dst), 1):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), dst)
+    return True
+
 
 def restore_preview(args):
     preview = subprocess.run(args[:2] + ["--dry-run", "--out-format=%i %n"] + args[2:],
@@ -720,13 +755,20 @@ def ui(page=None):
                         os.path.realpath(path) == os.path.realpath(HOME):
                     status.set_text("Choose a place outside your home folder (a USB drive or a network folder).")
                     continue
+                mountpoint, identity = mount_identity(path)
+                expected = any(m.get_root().get_path() == mountpoint for m in mounts)
+                selected_drive = not text and row is not None and hasattr(row, "firox_path")
+                if selected_drive and (not identity or mountpoint != path):
+                    status.set_text("The selected drive is no longer mounted.")
+                    continue
                 try:
                     os.makedirs(target_root(path), exist_ok=True)
                 except OSError as e:
                     status.set_text(f"Can't write there: {e.strerror}")
                     continue
                 conf = load_conf()
-                conf.update(DEST=path, DEST_URI=uri)
+                conf.update(DEST=path, DEST_URI=uri, DEST_MOUNT=mountpoint if expected else "",
+                            DEST_VOLUME=identity if expected else "")
                 save_conf(conf)
                 if not can_hardlink(target_root(path)):
                     m = Gtk.MessageDialog(transient_for=dlg, modal=True, message_type=Gtk.MessageType.INFO,
@@ -914,23 +956,39 @@ def ui(page=None):
                 lines.append(f"{action}   {rel} → {dst}")
             if not self.confirm_preview(lines):
                 return
-            done = 0
-            failures = []
-            for dst, src in plan.items():
-                try:
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    if os.path.islink(src):
-                        os.symlink(os.readlink(src), dst)
-                    elif os.path.isdir(src):
-                        shutil.copytree(src, dst, symlinks=True)
-                    else:
-                        with open(src, "rb") as source, open(dst, "xb") as target:
-                            shutil.copyfileobj(source, target)
-                        shutil.copystat(src, dst)
-                    done += 1
-                except OSError as e:
-                    failures.append(f"{dst}: {e.strerror or e}")
-            self.status.set_text(f"Restored {done} item(s). " + "; ".join(failures))
+            cancelled = threading.Event()
+            progress = Gtk.Dialog(title="Restoring selected items", transient_for=self, modal=True)
+            progress.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            label = Gtk.Label(xalign=0, margin=12)
+            progress.get_content_area().add(label)
+            progress.connect("response", lambda *_: cancelled.set())
+            progress.connect("delete-event", lambda *_: cancelled.set() or True)
+            progress.set_destroy_with_parent(True)
+            progress.connect("destroy", lambda *_: cancelled.set())
+            progress.show_all()
+
+            def finish(done, failures):
+                message = "Restore cancelled. " if cancelled.is_set() else ""
+                progress.destroy()
+                if self.get_visible():
+                    self.status.set_text(message + f"Restored {done} item(s). " + "; ".join(failures))
+                return False
+
+            def work():
+                done = 0
+                failures = []
+                for dst, src in plan.items():
+                    if cancelled.is_set():
+                        break
+                    GLib.idle_add(label.set_text, f"Restoring {os.path.relpath(src, self.current)}…")
+                    try:
+                        if restore_item(src, dst, cancelled):
+                            done += 1
+                    except OSError as err:
+                        failures.append(f"{dst}: {err}")
+                GLib.idle_add(finish, done, failures)
+
+            threading.Thread(target=work, daemon=True).start()
 
         def confirm_preview(self, lines):
             dlg = Gtk.Dialog(title="Preview restore", transient_for=self, modal=True)

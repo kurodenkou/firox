@@ -103,3 +103,41 @@ class FileMaintenanceTests(unittest.TestCase):
         self.assertEqual([item.key for item, _, retry in results if retry], ["partial"])
         self.assertIn("70 bytes removed", results[1][1])
         self.assertIn("30 bytes remaining", results[1][1])
+
+    def test_probe_preserves_existing_files(self):
+        backup = runpy.run_path(str(BIN / "firox-backup"))
+        for name in (".linktest-a", ".linktest-b"):
+            (self.root / name).write_text(name)
+        self.assertTrue(backup["can_hardlink"](self.root))
+        self.assertEqual(sorted(p.read_text() for p in self.root.iterdir()), [".linktest-a", ".linktest-b"])
+
+    def test_missing_or_replaced_volume(self):
+        problem = runpy.run_path(str(BIN / "firox-backup"))["destination_problem"]
+        conf = dict(DEST=str(self.root), DEST_MOUNT="/usb", DEST_VOLUME="disk-a")
+        for identity in [("/", "system"), ("/usb", "disk-b"), ("/usb", "disk-a")]:
+            with patch.dict(problem.__globals__, mount_identity=lambda _: identity):
+                self.assertEqual(bool(problem(conf)), identity != ("/usb", "disk-a"))
+
+    @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+    def test_staged_restore_and_cancellation(self):
+        import threading
+        restore = runpy.run_path(str(BIN / "firox-backup"))["restore_item"]
+        src, dst = self.root / "source", self.root / "restored"
+        src.mkdir()
+        (src / "original").write_text("saved")
+        cancelled = threading.Event()
+        self.assertTrue(restore(src, dst, cancelled))
+        (dst / "original").write_text("keep")
+        with self.assertRaises(FileExistsError):
+            restore(src, dst, cancelled)
+        cancelled.set()
+        self.assertFalse(restore(src, self.root / "another", cancelled))
+        self.assertEqual((dst / "original").read_text(), "keep")
+        self.assertEqual(set(self.root.iterdir()), {src, dst})
+
+    def test_successful_vacuum_with_large_recent_journal(self):
+        clean = runpy.run_path(str(BIN / "firox-cleanmgr"))
+        journal = clean["Item"]("journal", "Logs", "", "", system=True, measure=lambda: 2**28)
+        result = Mock(stdout="done journal\n", returncode=0)
+        with patch.dict(clean["cleanup_results"].__globals__, run=Mock(return_value=result)):
+            self.assertEqual(clean["cleanup_results"]([journal], Mock()), [(journal, "Vacuum completed", False)])

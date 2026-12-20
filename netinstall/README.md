@@ -103,3 +103,20 @@ download's size doesn't depend on the computer's RAM. Afterwards the installer
 creates `/var/lib/firox/oobe` in the new system (labelled for SELinux with the
 new system's own `setfiles` and policy), so the first start shows first-time
 setup, and copies its log to `/var/log/firox-install.log` there.
+
+### Disposable install acceptance test
+
+Build the installer from this checkout with `netinstall/build.sh`. On an x86-64
+host with QEMU, guestfish, Tesseract (English), and a matching OVMF code and
+variables pair, run:
+
+```sh
+python3 netinstall/test-install.py output/netinstall \
+  --uefi-code /path/to/OVMF_CODE.fd --uefi-vars /path/to/OVMF_VARS.fd
+```
+
+The test attaches a new sparse 64 GiB virtual disk, downloads the standard
+Firox image over the guest network, and runs the automatic installer. It checks
+the installed log offline and boots the disk to verify the welcome window and
+Get started button. Allow 8 GiB of guest RAM and room for the installed image.
+The temporary disk and private firmware variables are removed on exit.

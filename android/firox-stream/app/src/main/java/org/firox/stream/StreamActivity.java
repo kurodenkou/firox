@@ -211,14 +211,15 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
 
     // ---------------------------------------------------------------- network
 
-    private void send(char kind, Object json) {
-        if (ended || session == null) {
+    private synchronized void send(char kind, Object json) {
+        Protocol.Session destination = session;
+        if (ended || destination == null) {
             return;
         }
         byte[] data = Protocol.frame(kind, json);
         writer.execute(() -> {
             try {
-                Protocol.send(session.out, data);
+                Protocol.send(destination.out, data);
             } catch (IOException e) {
                 // the reader notices and ends the stream
             }
@@ -371,7 +372,7 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
                 .show();
     }
 
-    private void stop(boolean sayGoodbye) {
+    private synchronized void stop(boolean sayGoodbye) {
         if (session == null) {
             return;
         }
