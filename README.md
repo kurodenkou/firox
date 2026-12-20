@@ -17,6 +17,8 @@ Themes, icons, wallpapers and the Start menu are original work; no Microsoft ass
 
 ![Firox Linux desktop with the Start menu open](docs/screenshots/start-menu.png)
 
+The [desktop guide](docs/guide.html#everyday-tasks) explains how to undo a move, eject a busy drive, compare a backup, find a setting and reconnect a stream.
+
 ## Install
 
 On Fedora Atomic or Universal Blue, switch to Firox and restart:

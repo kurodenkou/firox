@@ -10,6 +10,7 @@ desktop (TLS on TCP 48300; see the top of `/usr/bin/firox-stream`).
 - **Pairing:** the first time, type the 4-digit PIN the computer shows. The
   token it gives back is kept, so later connections don't ask again.
   Long-press a paired computer to forget it.
+- If the connection drops during a session, the app waits five seconds and retries the paired computer. Tap **Cancel** to stop the countdown.
 - **Picture and sound:** H.264 and Opus, decoded in hardware (MediaCodec)
   with low-latency settings; letterboxed, full screen, landscape.
 - **Touch:** tap to click, long-press to right-click, drag to drag, two

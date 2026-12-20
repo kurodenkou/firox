@@ -40,6 +40,7 @@
 <div class="wrap">
 
 <ul class="toc">
+    <li><a href="#everyday-tasks">Everyday desktop tasks</a></li>
     <li><a href="#ujust">ujust commands</a></li>
     <li><a href="#customising">Customising</a></li>
     <li><a href="#building">Building and signing</a></li>
@@ -48,6 +49,18 @@
     <li><a href="internals.html">Under the hood: every part of the desktop →</a></li>
     <li><a href="#limitations">Known limitations</a></li>
 </ul>
+
+<h2 id="everyday-tasks">Everyday desktop tasks</h2>
+<h3>Undo a move</h3>
+<p>In the Explorer window where you moved the files, open <b>Tools → Recent file operations…</b>, select the move and choose <b>Undo move</b>. Explorer checks that the moved items are unchanged and their original locations are free.</p>
+<h3>Remove a busy drive</h3>
+<p>Right-click the drive in Explorer and choose Eject. If a Firox transfer or backup is using it, choose <b>Show operation</b> for details or <b>Eject when finished</b> to wait. Leave the drive connected until it unmounts.</p>
+<h3>Compare a backup</h3>
+<p>In <b>Backup and Restore</b>, open <b>Restore files…</b>, pick a backup, select one file and click <b>Compare…</b>. You can see its size and modification time alongside the current copy, or see that the current copy is missing. Two UTF-8 text files up to 1 MiB each also get a line-by-line comparison.</p>
+<h3>Find a setting</h3>
+<p>Open Settings and type “screen turns off”, “text too small” or “change where backups go”. Press Enter to open the first match, or select another result.</p>
+<h3>Reconnect a stream</h3>
+<p>If a running Firox Stream session loses its connection, the Linux, browser and Android clients count down five seconds and try the same host again. Choose Cancel during the countdown to stay disconnected.</p>
 
 <h2 id="ujust"><code>ujust</code> commands</h2>
 <p>Type these in the Command Prompt. Run <code>ujust</code> on its own to list everything.</p>

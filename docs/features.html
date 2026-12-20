@@ -262,6 +262,7 @@
         <h3>Firox Explorer</h3>
         <p>Firox's file manager. It opens when you double-click Computer or your home folder, press <kbd>Super</kbd>+<kbd>E</kbd>, or open any folder.</p>
 <ul>
+    <li>Undo a local move in <b>Recent file operations</b>, or queue a busy drive to eject after a Firox transfer or backup finishes.</li>
     <li><b>Sidebar:</b> your folders and bookmarks, your drives (click to open, right-click to eject) and your network places.</li>
     <li><b>Tabs:</b> <kbd>Ctrl</kbd>+<kbd>T</kbd> opens one, a middle-click opens a folder in a new tab, and you can drop files on a tab to move them there.</li>
     <li><b>Search:</b> type to find things in this folder. Click <b>Subfolders</b> to search everything inside it too; Start → <b>Search</b> opens it that way.</li>
@@ -565,7 +566,7 @@
 <ul>
     <li><b>Each backup</b> is a dated folder with a complete copy, but unchanged files aren't stored twice.</li>
     <li><b>What's kept:</b> hourly backups for a day, daily for a month, then weekly.</li>
-    <li><b>Restore</b> files from any date, or everything.</li>
+    <li><b>Restore</b> files from any date, or everything. Compare a single file with its current copy first, including line changes for small text files.</li>
     <li><b>Windows programs</b> (their shared C: drive, with saved games) are included, or left out with one tick. Proton downloads never take up backup space.</li>
 </ul>
         <p class="tech">firox-backup (rsync --link-dest, like the original Time Machine). FAT/exFAT drives and most network shares get a Latest copy plus Older versions.</p>
@@ -623,6 +624,7 @@
     <li><b>In a web browser too:</b> tick <i>Let web browsers stream it too</i> and open its address (<code>https://NAME.local:48301/</code>) on a phone, tablet or any computer. There's no app to install, and keyboard, mouse, touch and controllers all work.</li>
     <li><b>Turned off until you want it:</b> nobody can stream a computer until you tick <i>Let other computers stream this one</i> on it.</li>
 </ul>
+        <p>After a connection drops, the Linux, browser and Android clients offer a five-second countdown before reconnecting.</p>
         <p class="tech">firox-stream: GStreamer (portal screen capture, VA-API/NVENC/QSV AV1, H.265 or H.264, SVT-AV1, x264, Opus) over TLS on port 48300 (to browsers: WebRTC via webrtcbin, signalled over a WebSocket on 48301), uinput for input and virtual Xbox 360 controllers (SDL reads them here)</p>
     </div>
     <figure>
@@ -667,7 +669,7 @@
 <div class="grid two">
 <div class="card">
     <h3>Settings</h3>
-    <p>The Control Panel, in alphabetical order. It covers:</p><ul><li>Display, sound, network, Bluetooth, printers and disks</li><li>Web Apps, Android and the Bazaar app store</li><li>Date and Time, <b>Taskbar</b> and <b>Default Programs</b> (browser, email, music, pictures and more)</li><li><b>User Accounts</b> (your picture and password), Startup Programs, System Restore, Backup and Sync</li><li><b>Security Center</b>, Virus Scan, Event Viewer, Device Manager, Disk Cleanup and Night Light</li></ul>
+    <p>Search Settings by name or describe a task such as “change where backups go”. You can also browse the Control Panel in alphabetical order. It covers:</p><ul><li>Display, sound, network, Bluetooth, printers and disks</li><li>Web Apps, Android and the Bazaar app store</li><li>Date and Time, <b>Taskbar</b> and <b>Default Programs</b> (browser, email, music, pictures and more)</li><li><b>User Accounts</b> (your picture and password), Startup Programs, System Restore, Backup and Sync</li><li><b>Security Center</b>, Virus Scan, Event Viewer, Device Manager, Disk Cleanup and Night Light</li></ul>
     <p class="tech">firox-control-panel</p>
 </div>
 <div class="card">
