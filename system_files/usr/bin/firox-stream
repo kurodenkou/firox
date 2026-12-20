@@ -1201,7 +1201,10 @@ def read_http_request(sock, limit=16384):
     return parts[0], parts[1].split("?")[0], headers, rest
 
 
+ANDROID_APK = "firox-stream.apk"
+
 WEB_FILES = {
+    "/" + ANDROID_APK: (ANDROID_APK, "application/vnd.android.package-archive"),
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -1210,8 +1213,8 @@ WEB_FILES = {
 }
 
 
-def http_reply(sock, status, body=b"", ctype="text/plain; charset=utf-8", extra=""):
-    head = (f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
+def http_reply(sock, status, body=b"", ctype="text/plain; charset=utf-8", extra="", content_length=None):
+    head = (f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body) if content_length is None else content_length}\r\n"
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
             "X-Frame-Options: DENY\r\n"
             "Content-Security-Policy: default-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
@@ -2676,9 +2679,16 @@ class Host:
                 http_reply(sock, "404 Not Found", b"Not found.\n")
             else:
                 name, ctype = entry
-                with open(name if name.startswith("/") else os.path.join(WEB_DIR, name), "rb") as fh:
-                    body = fh.read()
-                http_reply(sock, "200 OK", b"" if method == "HEAD" else body, ctype)
+                try:
+                    with open(os.path.join(WEB_DIR, name), "rb") as fh:
+                        length = os.fstat(fh.fileno()).st_size
+                        body = fh.read() if method == "GET" else b""
+                except FileNotFoundError:
+                    http_reply(sock, "404 Not Found")
+                else:
+                    attachment = (f'Content-Disposition: attachment; filename="{ANDROID_APK}"\r\n'
+                                  if name == ANDROID_APK else "")
+                    http_reply(sock, "200 OK", body, ctype, attachment, length)
         except (OSError, ValueError, EOFError) as e:
             log(f"{address}: web: {e}")
         try:
@@ -4370,11 +4380,53 @@ def client_ui(address=None):
             unpair = Gtk.Button(label="Forget Paired Computers")
             unpair.connect("clicked", self.on_unpair)
             buttons.add(unpair)
+            android = Gtk.Button(label="Get Android app…")
+            android.connect("clicked", self.android_app)
+            buttons.add(android)
             box.add(buttons)
             self.update_note()
             self.refresh()
             self.update_watching()
             GLib.timeout_add_seconds(3, self.update_watching)
+
+        def android_app(self, _button):
+            apk = os.path.join(WEB_DIR, ANDROID_APK)
+            if not os.path.isfile(apk):
+                error(self, "The Android APK is missing from this installation.")
+                return
+            dlg = Gtk.Dialog(title="Firox Stream for Android", transient_for=self, modal=True)
+            dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+            dlg.add_button("Save APK…", Gtk.ResponseType.ACCEPT)
+            area = dlg.get_content_area()
+            area.set_border_width(12)
+            area.set_spacing(8)
+            conf = load_conf()
+            if conf.get("enabled") and conf.get("web") and not policy_forbids():
+                area.add(Gtk.Label(label="Open this address on your Android device on the same network:",
+                                   xalign=0, wrap=True))
+                for url in web_addresses(conf):
+                    area.add(Gtk.Label(label=url + ANDROID_APK, selectable=True, xalign=0))
+            else:
+                area.add(Gtk.Label(label="Save the APK to transfer it to your Android device. "
+                                   "For a download link on your network, enable streaming and web browsers.",
+                                   xalign=0, wrap=True, max_width_chars=55))
+            dlg.show_all()
+            save = dlg.run() == Gtk.ResponseType.ACCEPT
+            dlg.destroy()
+            if not save:
+                return
+            chooser = Gtk.FileChooserDialog(title="Save Android app", transient_for=self,
+                                            action=Gtk.FileChooserAction.SAVE)
+            chooser.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            chooser.add_button("Save", Gtk.ResponseType.ACCEPT)
+            chooser.set_current_name(ANDROID_APK)
+            chooser.set_do_overwrite_confirmation(True)
+            if chooser.run() == Gtk.ResponseType.ACCEPT:
+                try:
+                    Gio.File.new_for_path(apk).copy(chooser.get_file(), Gio.FileCopyFlags.OVERWRITE, None, None)
+                except GLib.Error as exc:
+                    error(self, "Could not save the Android app", str(exc))
+            chooser.destroy()
 
         def update_watching(self):
             if not self.get_visible() and self.get_realized():
