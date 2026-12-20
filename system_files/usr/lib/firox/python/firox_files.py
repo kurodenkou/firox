@@ -1,5 +1,9 @@
 """File selections shared by Explorer and the desktop (GTK 3)."""
+import fcntl
+import hashlib
+import json
 import os
+import tempfile
 import subprocess
 import urllib.parse
 
@@ -10,6 +14,83 @@ URI_LIST = "text/uri-list"
 KDE_CUT = "application/x-kde-cutselection"
 TEXT = "text/plain;charset=utf-8"
 _owner = None
+
+
+def move_stamp(path):
+    """Identify the moved item and changes to descendants, without following symlinks."""
+    digest = hashlib.sha256()
+
+    def visit(item, rel):
+        st = os.lstat(item)
+        digest.update(repr((rel, st.st_dev, st.st_ino, st.st_mode, st.st_size,
+                            st.st_mtime_ns, st.st_ctime_ns)).encode("utf-8", "backslashreplace"))
+        if os.path.isdir(item) and not os.path.islink(item):
+            for name in sorted(os.listdir(item)):
+                visit(os.path.join(item, name), os.path.join(rel, name))
+    visit(path, "")
+    return digest.digest()
+
+
+def undo_conflict(original, moved, stamp):
+    if os.path.lexists(original):
+        return f"The original location is occupied: {original}"
+    if not os.path.isdir(os.path.dirname(original)):
+        return f"The original folder is unavailable: {os.path.dirname(original)}"
+    try:
+        if move_stamp(moved) == stamp:
+            return ""
+    except OSError as err:
+        return str(err)
+    return f"The moved item has changed: {moved}"
+
+
+def activity_dir():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "firox-transfers")
+
+
+def register_activity(steps, title):
+    """Hold a per-job lock so a crashed client's record is never reported as busy."""
+    try:
+        folder = activity_dir()
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        file = tempfile.NamedTemporaryFile(mode="w", dir=folder, prefix="job-")
+        fcntl.flock(file, fcntl.LOCK_EX)
+        paths = {os.path.abspath(path) for step in steps for path in step[2:4] if path}
+        json.dump([title, sorted(paths)], file)
+        file.flush()
+        return file
+    except OSError:
+        return None
+
+
+def drive_activities(roots):
+    def touches(paths):
+        return any(os.path.commonpath([root, os.path.realpath(path)]) == root
+                   for root in roots for path in paths if path)
+
+    found = []
+    import glob
+    for path in glob.glob(os.path.join(activity_dir(), "job-*")):
+        try:
+            with open(path) as file:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    title, paths = json.load(file)
+                    if touches(paths):
+                        found.append(title)
+        except (OSError, ValueError):
+            continue
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    try:
+        with open(os.path.join(state, "firox", "backup.json")) as file:
+            backup = json.load(file)
+        if backup.get("running") and touches([backup.get("destination")]):
+            os.kill(backup["pid"], 0)
+            found.append("Backup to " + backup["destination"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return found
 
 
 def formats(uris, cut):

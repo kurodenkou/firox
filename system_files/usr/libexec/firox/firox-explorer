@@ -265,8 +265,13 @@ class Job:
 
     AUTO_CLOSE = 6          # seconds a window with only notes stays up
 
-    def __init__(self, parent, title, steps, done, completed=None):
+    def __init__(self, parent, title, steps, done, completed=None, record_moves=False, undo=None):
         self.completed = completed
+        self.record_moves = record_moves
+        self.moved = {}
+        self.undo = undo
+        self.undo_running = False
+        self.activity = firox_files.register_activity(steps, title + ": " + steps[0][0]) if len(steps[0]) == 4 else None
         self.failed = False
         self.parent, self.title, self.steps, self.done = parent, title, steps, done
         self.proc = None
@@ -391,6 +396,10 @@ class Job:
             self.current_bytes = 0
             self.current_target = step[3] if sizes is not None else None
             try:
+                if self.undo is not None:
+                    reason = firox_files.undo_conflict(step[3], step[2], self.undo[step[2]][1])
+                    if reason:
+                        raise OSError(reason)
                 self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=subprocess.PIPE, text=True, errors="replace", env=env)
                 said = False
@@ -400,6 +409,13 @@ class Job:
                         said = True
                         self.log(line)
                 self.proc.wait()
+                if self.proc.returncode == 0 and self.record_moves and step[2]:
+                    try:
+                        self.moved[step[3]] = (step[2], firox_files.move_stamp(step[3]))
+                    except OSError as err:
+                        self.notes.append(f"Undo unavailable for {step[3]}: {err}")
+                if self.proc.returncode == 0 and self.undo is not None:
+                    self.undo.pop(step[2])
                 if self.proc.returncode != 0:
                     self.failed = True
                 if self.proc.returncode != 0 and not said and not self.cancelled:
@@ -412,6 +428,8 @@ class Job:
                 self.done_bytes += sizes[i]
         if self.cancelled:
             self.not_started = [step[0] for step in steps[self.started_steps:]]
+        if self.activity:
+            self.activity.close()
         self.steps = None
         self.finished = True
         GLib.idle_add(self.finish)
@@ -1088,17 +1106,82 @@ class Explorer(Gtk.ApplicationWindow):
         return False
 
     def eject(self, mount):
+        drive = mount.get_drive()
+        mounts = [v.get_mount() for v in drive.get_volumes()] if drive and mount.can_eject() else [mount]
+        roots = [os.path.realpath(m.get_root().get_path()) for m in mounts if m and m.get_root().get_path()]
+        ejectable = mount.can_eject()
+
+        def submit():
+            op = Gtk.MountOperation(parent=self)
+            if ejectable:
+                mount.eject_with_operation(Gio.MountUnmountFlags.NONE, op, None, done)
+            else:
+                mount.unmount_with_operation(Gio.MountUnmountFlags.NONE, op, None, done)
+
         def done(m, res):
             try:
-                (m.eject_with_operation_finish if m.can_eject() else m.unmount_with_operation_finish)(res)
+                (m.eject_with_operation_finish if ejectable else m.unmount_with_operation_finish)(res)
             except GLib.Error as err:
-                error_box(self, "Couldn't remove the drive", err.message)
+                busy = firox_files.drive_activities(roots)
+                if busy:
+                    offer(busy)
+                else:
+                    error_box(self, "Couldn't remove the drive", err.message)
             self.fill_sidebar()
-        op = Gtk.MountOperation(parent=self)
-        if mount.can_eject():
-            mount.eject_with_operation(Gio.MountUnmountFlags.NONE, op, None, done)
+
+        def offer(busy):
+            dlg = Gtk.MessageDialog(transient_for=self, modal=False, buttons=Gtk.ButtonsType.NONE,
+                                    text=f"{mount.get_name()} is in use")
+            dlg.format_secondary_text("\n".join(busy))
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Show operation", 1)
+            wait = dlg.add_button("Eject when finished", 2)
+            waiting = False
+
+            def update():
+                current = firox_files.drive_activities(roots)
+                if current:
+                    dlg.format_secondary_text("\n".join(current))
+                elif waiting:
+                    dlg.destroy()
+                    submit()
+                else:
+                    dlg.format_secondary_text("The operations have finished.")
+                return True
+
+            def response(_d, result):
+                nonlocal waiting
+                if result == 2:
+                    waiting = True
+                    wait.set_sensitive(False)
+                    wait.set_label("Waiting to eject…")
+                elif result == 1:
+                    current = firox_files.drive_activities(roots)
+                    if any(item.startswith("Backup to ") for item in current):
+                        spawn(["firox-backup"])
+                    elif self.recent_transfers and any(job and not job.finished for job, _, _ in self.recent_transfers):
+                        self.show_recent_transfers()
+                    else:
+                        info = Gtk.MessageDialog(transient_for=dlg, modal=True, buttons=Gtk.ButtonsType.CLOSE,
+                                                 text="Drive activity")
+                        info.format_secondary_text("\n".join(current) or "Finished")
+                        info.run()
+                        info.destroy()
+                else:
+                    dlg.destroy()
+
+            timer = GLib.timeout_add_seconds(1, update)
+            gone = mount.connect("unmounted", lambda *_: dlg.destroy())
+            dlg.connect("destroy", lambda *_: (GLib.source_remove(timer), mount.disconnect(gone)))
+            dlg.set_destroy_with_parent(True)
+            dlg.connect("response", response)
+            dlg.show_all()
+
+        busy = firox_files.drive_activities(roots)
+        if busy:
+            offer(busy)
         else:
-            mount.unmount_with_operation(Gio.MountUnmountFlags.NONE, op, None, done)
+            submit()
 
     def open_volume(self, vol):
         m = vol.get_mount()
@@ -1817,7 +1900,7 @@ class Explorer(Gtk.ApplicationWindow):
             return
         job = None
         if steps:
-            job = Job(self, "Moving files" if move else "Copying files", steps, self.update_status, completed)
+            job = Job(self, "Moving files" if move else "Copying files", steps, self.update_status, completed, record_moves=move)
         elif completed:
             completed(False)
         sources = {step[2] for step in steps}
@@ -1837,6 +1920,7 @@ class Explorer(Gtk.ApplicationWindow):
         dlg.set_default_size(540, 340)
         dlg.add_button("Close", Gtk.ResponseType.CLOSE)
         dlg.add_button("Open destination", 1)
+        undo = dlg.add_button("Undo move", 2)
         box = dlg.get_content_area()
         box.set_border_width(12)
         box.set_spacing(8)
@@ -1853,6 +1937,7 @@ class Explorer(Gtk.ApplicationWindow):
 
         def refresh():
             job, dest, skipped = entries[picker.get_active()]
+            undo.set_sensitive(bool(job and job.finished and job.moved and not job.undo_running))
             if job is None:
                 state = "Skipped"
             elif job.cancelled:
@@ -1872,6 +1957,11 @@ class Explorer(Gtk.ApplicationWindow):
             return True
 
         def response(_dlg, result):
+            if result == 2:
+                job = entries[picker.get_active()][0]
+                if job and job.finished and job.moved and not job.undo_running:
+                    self.undo_move(job)
+                return
             if result == 1:
                 self.navigate(entries[picker.get_active()][1])
             dlg.destroy()
@@ -1882,6 +1972,29 @@ class Explorer(Gtk.ApplicationWindow):
         dlg.connect("response", response)
         dlg.set_destroy_with_parent(True)
         dlg.show_all()
+
+    def undo_move(self, job):
+        job.undo_running = True
+        moved = list(job.moved.items())
+
+        def check():
+            conflicts = [reason for dst, (src, stamp) in moved
+                         if (reason := firox_files.undo_conflict(src, dst, stamp))]
+            GLib.idle_add(ready, conflicts)
+
+        def ready(conflicts):
+            if conflicts:
+                job.undo_running = False
+                error_box(self, "Cannot undo this move", "\n".join(conflicts))
+                return False
+            steps = [(f"Restoring {src}", ["mv", "-T", "--update=none-fail", "--", dst, src], dst, src)
+                     for dst, (src, _) in moved]
+
+            def finished(_ok):
+                job.undo_running = False
+            Job(self, "Undo move", steps, self.update_status, finished, undo=job.moved)
+            return False
+        threading.Thread(target=check, daemon=True).start()
 
     def copy(self, cut):
         uris = [r[C_URI] for r in self.selected_rows()]

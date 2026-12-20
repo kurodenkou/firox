@@ -248,6 +248,7 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void readLoop() {
+        boolean lost = false;
         String reason = "";
         try {
             while (!ended) {
@@ -328,12 +329,14 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
                 }
             }
         } catch (IOException e) {
+            lost = !ended;
             reason = ended ? "" : "The connection was lost.";
         } catch (Exception e) {
             reason = "Something went wrong: " + e;
         }
         String why = reason;
-        ui.post(() -> streamEnded(why));
+        boolean reconnect = lost;
+        ui.post(() -> streamEnded(why, reconnect));
     }
 
     private void onVideo(byte[] au) {
@@ -355,11 +358,33 @@ public class StreamActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    private void streamEnded(String reason) {
+    private void streamEnded(String reason, boolean reconnect) {
         if (isFinishing()) {
             return;
         }
         stop(false);
+        if (reconnect && !isDestroyed()) {
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle("Connection lost")
+                    .setMessage("Reconnecting in 5 seconds…")
+                    .setNegativeButton("Cancel", (d, w) -> finish())
+                    .setOnCancelListener(d -> finish()).show();
+            android.os.CountDownTimer timer = new android.os.CountDownTimer(5000, 1000) {
+                public void onTick(long ms) {
+                    dialog.setMessage("Reconnecting in " + ((ms + 999) / 1000) + " seconds…");
+                }
+                public void onFinish() {
+                    if (!isFinishing() && !isDestroyed()) {
+                        setResult(RESULT_OK, getIntent());
+                        dialog.dismiss();
+                        finish();
+                    }
+                }
+            };
+            dialog.setOnDismissListener(d -> timer.cancel());
+            timer.start();
+            return;
+        }
         if (reason == null || reason.isEmpty() || "stopped".equals(reason)) {
             finish();
             return;

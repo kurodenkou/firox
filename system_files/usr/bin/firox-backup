@@ -35,6 +35,8 @@ Settings: ~/.config/firox/backup.conf. State: ~/.local/state/firox/backup.json.
 """
 
 import ctypes
+import difflib
+import stat
 import fcntl
 import json
 import os
@@ -323,7 +325,7 @@ def _run_backup(quiet):
     with open(exfile, "w") as fh:
         fh.write("\n".join("/" + e if not e.startswith("*") else e for e in excludes(conf)) + "\n")
     started = time.time()
-    save_state(running=True, progress=0, started=started, pid=os.getpid(), message="Backing up…")
+    save_state(running=True, destination=conf["DEST"], progress=0, started=started, pid=os.getpid(), message="Backing up…")
     progress = lambda p: save_state(progress=p)  # noqa: E731
     name = time.strftime(STAMP)
     hardlinks = can_hardlink(root)
@@ -462,6 +464,36 @@ def restore_item(src, dst, cancelled):
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err), dst)
     return True
+
+
+def compare_backup(src, current):
+    sides = []
+    text = []
+    for title, path in (("Backup", src), ("Current", current)):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            sides.append(f"{title}: missing")
+            text.append(None)
+            continue
+        sides.append(f"{title}: {st.st_size:,} bytes · {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_mtime))}")
+        lines = None
+        if stat.S_ISREG(st.st_mode) and st.st_size <= 1024 * 1024:
+            with open(path, "rb") as fh:
+                data = fh.read(1024 * 1024 + 1)
+            if len(data) <= 1024 * 1024 and b"\0" not in data:
+                try:
+                    lines = data.decode("utf-8-sig").splitlines(keepends=True)
+                except UnicodeDecodeError:
+                    pass
+        text.append(lines)
+    if None in text:
+        diff = "Line comparison requires two UTF-8 text files of 1 MiB or less."
+    elif text[0] == text[1]:
+        diff = "The text is identical."
+    else:
+        diff = "\n".join(line.rstrip("\n") for line in difflib.unified_diff(*text, fromfile="Backup", tofile="Current"))
+    return sides, diff
 
 
 def temporary_restore(src, runtime):
@@ -911,7 +943,9 @@ def ui(page=None):
             b_sel.connect("clicked", lambda _b: self.restore_selected())
             b_test = Gtk.Button(label="Test restore…")
             b_test.connect("clicked", self.test_restore)
-            for b in (b_open, b_test, b_all, b_sel):
+            compare = Gtk.Button(label="Compare…")
+            compare.connect("clicked", self.compare_selected)
+            for b in (b_open, b_test, compare, b_all, b_sel):
                 row.pack_start(b, False, False, 0)
             outer.pack_start(row, False, False, 0)
             self.current = None
@@ -951,6 +985,48 @@ def ui(page=None):
                 self.files.remove(child)
             self.fill(it, self.files[it][2])
             self.fv.expand_row(path, False)
+
+        def compare_selected(self, _button):
+            model, paths = self.fv.get_selection().get_selected_rows()
+            src = model[paths[0]][2] if len(paths) == 1 else None
+            if not src or os.path.isdir(src):
+                self.status.set_text("Select one file to compare.")
+                return
+            current = os.path.join(HOME, os.path.relpath(src, self.current))
+            self.status.set_text("Comparing files…")
+            self.set_sensitive(False)
+
+            def work():
+                try:
+                    sides, diff = compare_backup(src, current)
+                except OSError as err:
+                    sides, diff = [], str(err)
+                GLib.idle_add(show, sides, diff)
+
+            def show(sides, diff):
+                if not self.get_visible():
+                    return False
+                self.set_sensitive(True)
+                self.status.set_text("")
+                dlg = Gtk.Dialog(title=f"Compare {os.path.basename(src)}", transient_for=self, modal=True)
+                dlg.set_default_size(740, 440)
+                dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+                area = dlg.get_content_area()
+                area.set_border_width(12)
+                row = Gtk.Box(spacing=20)
+                for side in sides:
+                    row.pack_start(Gtk.Label(label=side, xalign=0, selectable=True), True, True, 0)
+                area.add(row)
+                scroll = Gtk.ScrolledWindow(vexpand=True)
+                view = Gtk.TextView(editable=False, monospace=True)
+                view.get_buffer().set_text(diff)
+                scroll.add(view)
+                area.add(scroll)
+                dlg.show_all()
+                dlg.run()
+                dlg.destroy()
+                return False
+            threading.Thread(target=work, daemon=True).start()
 
         def test_restore(self, _button):
             model, paths = self.fv.get_selection().get_selected_rows()
@@ -1120,6 +1196,8 @@ def ui(page=None):
             win.present()
             if args[:1] == ["restore"] and load_conf().get("DEST"):
                 Restore(win).show_all()
+            if args[:1] == ["destination"]:
+                win.choose_dest()
             return 0
 
     return App().run([sys.argv[0]] + ([page] if page else []))
@@ -1154,7 +1232,7 @@ def main(argv):
         if state.get("message"):
             print(state["message"])
         return 0
-    if cmd in ("", "restore"):
+    if cmd in ("", "restore", "destination"):
         return ui(cmd)
     print(__doc__.strip(), file=sys.stderr)
     return 2

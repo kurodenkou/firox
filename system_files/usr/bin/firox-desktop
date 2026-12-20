@@ -1074,11 +1074,14 @@ class Desktop:
                 completed(False)
             return
         success = True
+        activity = firox_files.register_activity(steps, "Desktop: " + steps[0][0])
 
         def finished(ok):
             nonlocal remaining, success
             remaining -= 1
             success = success and ok
+            if not remaining and activity:
+                activity.close()
             if not remaining and completed:
                 completed(success)
 

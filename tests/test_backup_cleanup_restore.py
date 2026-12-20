@@ -15,6 +15,17 @@ class FileMaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_compare_restore_text_and_missing_current_file(self):
+        compare = runpy.run_path(str(BIN / "firox-backup"))["compare_backup"]
+        saved, current = self.root / "saved", self.root / "current"
+        saved.write_text("original\n")
+        sides, _ = compare(saved, current)
+        self.assertIn("missing", sides[1])
+        current.write_text("edited\n")
+        _, diff = compare(saved, current)
+        self.assertIn("-original", diff)
+        self.assertIn("+edited", diff)
+
     def test_quarantine_restore_preserves_collisions(self):
         scan = runpy.run_path(str(BIN / "firox-virusscan"))
         original = self.root / "example.txt"

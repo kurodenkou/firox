@@ -344,6 +344,21 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- connecting
 
+    private static final int STREAM_REQUEST = 1;
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == STREAM_REQUEST && result == RESULT_OK && data != null) {
+            Entry e = new Entry();
+            e.name = data.getStringExtra("name");
+            e.address = data.getStringExtra("address");
+            e.port = data.getIntExtra("port", 0);
+            e.fingerprint = data.getStringExtra("fingerprint");
+            ui.post(() -> connect(e));
+        }
+    }
+
     private void connect(Entry e) {
         if (connecting) {
             return;
@@ -368,7 +383,10 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     progress.dismiss();
                     session = s;
-                    startActivity(new Intent(this, StreamActivity.class));
+                    Intent stream = new Intent(this, StreamActivity.class)
+                            .putExtra("name", e.name).putExtra("address", e.address)
+                            .putExtra("port", e.port).putExtra("fingerprint", s.fingerprint);
+                    startActivityForResult(stream, STREAM_REQUEST);
                 });
             } catch (Protocol.IdentityChangedException changed) {
                 ui.post(() -> {

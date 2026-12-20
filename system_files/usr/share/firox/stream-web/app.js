@@ -85,7 +85,16 @@ function show(which) {
     for (const id of ["connect-form", "pin-form", "busy"]) $(id).hidden = id !== which;
 }
 
+let retryTimer;
+function cancelRetry() {
+    clearInterval(retryTimer);
+    $("cancel-retry").hidden = true;
+}
+$("cancel-retry").onclick = () => { cancelRetry(); say("Disconnected."); };
+let intentionalClose = false;
 function connect(name) {
+    cancelRetry();
+    intentionalClose = false;
     if (!window.isSecureContext || !window.RTCPeerConnection) {
         say("This browser can't stream: it needs WebRTC, on this page's https:// address.", true);
         return;
@@ -102,7 +111,16 @@ function connect(name) {
     ws.onclose = () => {
         const wasStreaming = streaming;
         stop();
-        if (!$("message").classList.contains("error"))
+        if (wasStreaming && !intentionalClose && store(TOKEN)) {
+            let seconds = 5;
+            $("cancel-retry").hidden = false;
+            const countdown = () => say(`Connection lost. Reconnecting in ${seconds} seconds…`);
+            countdown();
+            retryTimer = setInterval(() => {
+                if (--seconds === 0) connect(name);
+                else countdown();
+            }, 1000);
+        } else if (!$("message").classList.contains("error"))
             say(wasStreaming ? "Disconnected." : "The connection closed.", !wasStreaming);
     };
 }
@@ -143,6 +161,7 @@ async function handle(k, d, name) {
         $("takeover").onclick = () => { send("J", { mode: "takeover" }); show("connect-form"); say("Starting…"); };
         break;
     case "E":
+        intentionalClose = true;
         say(d.error || "The other computer ended the stream.", true);
         if (/PIN|paired|pair/i.test(d.error || "")) store(TOKEN, null);
         break;
@@ -538,6 +557,7 @@ $("b-unlock").onclick = () => {
     if (password) send("U", { password });
 };
 $("b-stop").onclick = () => {
+    intentionalClose = true;
     send("Q");
     say("Disconnected.");
     if (ws) ws.close();

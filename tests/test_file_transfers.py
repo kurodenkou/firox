@@ -24,6 +24,30 @@ Explorer = runpy.run_path(str(USR / "bin/firox-explorer"), run_name="explorer")[
 class FileSelections(unittest.TestCase):
     uris = ["file:///tmp/a%20b", "file:///tmp/%23%CE%BB"]
 
+    def test_undo_requires_unchanged_tree_and_free_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original, moved = Path(tmp) / "old", Path(tmp) / "new"
+            moved.mkdir()
+            child = moved / "document"
+            child.write_text("before")
+            stamp = files.move_stamp(moved)
+            self.assertFalse(files.undo_conflict(original, moved, stamp))
+            original.touch()
+            self.assertIn("occupied", files.undo_conflict(original, moved, stamp))
+            original.unlink()
+            child.write_text("after")
+            self.assertIn("changed", files.undo_conflict(original, moved, stamp))
+
+    def test_eject_tracks_only_matching_live_transfers(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_RUNTIME_DIR=tmp,
+                                                               XDG_STATE_HOME=tmp):
+            mount = tmp + "/usb"
+            steps = [("Copy", [], "/source", mount + "/file")]
+            with files.register_activity(steps, "Copy") as record:
+                self.assertEqual(files.drive_activities([mount]), ["Copy"])
+                self.assertFalse(files.drive_activities([mount + "2"]))
+            self.assertFalse(files.drive_activities([mount]))
+
     def test_formats(self):
         for cut in (True, False):
             offer = files.formats(self.uris, cut)

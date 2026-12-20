@@ -475,6 +475,7 @@ class Channel:
         self.sock = sock
         self.on_message = on_message
         self.on_close = on_close
+        self.transport_lost = False
         self.lock = threading.Lock()
         self.out = collections.deque()
         self.queued = 0
@@ -551,8 +552,10 @@ class Channel:
                     elif time.monotonic() - stalled_since > 20:
                         raise OSError("the other computer stopped answering")
         except EOFError:
+            self.transport_lost = True
             self.close("disconnected")
         except (OSError, ValueError) as e:
+            self.transport_lost = isinstance(e, OSError)
             self.close(str(e) or e.__class__.__name__)
         finally:
             with self.lock:
@@ -3829,6 +3832,8 @@ def client_ui(address=None):
             self.rel = [0.0, 0.0]
             self.rel_pending = False
             self.stopping = False
+            self.remote_end = False
+            self.retry = False
             self.ended = False
             self.pads = None                    # game controllers (Pads), once connected
             self.quality = None                 # the picture quality the host is sending
@@ -4046,6 +4051,7 @@ def client_ui(address=None):
                 msg = json.loads(payload)
                 GLib.idle_add(self.quality_now, str(msg.get("quality", "")), str(msg.get("by") or ""))
             elif kind == "E":
+                self.remote_end = True
                 self.channel.close(json.loads(payload).get("error", ""))
 
         def quality_now(self, quality, by):
@@ -4089,7 +4095,24 @@ def client_ui(address=None):
                     p.set_state(Gst.State.NULL)
             if not self.ended:
                 self.ended = True
-                if not self.stopping and reason not in ("", "stopped"):
+                if self.channel.transport_lost and not self.stopping and not self.remote_end:
+                    dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                               text="The connection was lost")
+                    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+                    remaining = 5
+                    def tick():
+                        nonlocal remaining
+                        dialog.format_secondary_text(f"Reconnecting in {remaining} seconds…")
+                        if remaining == 0:
+                            dialog.response(Gtk.ResponseType.OK)
+                        remaining -= 1
+                        return True
+                    tick()
+                    timer = GLib.timeout_add_seconds(1, tick)
+                    self.retry = dialog.run() == Gtk.ResponseType.OK
+                    GLib.source_remove(timer)
+                    dialog.destroy()
+                elif not self.stopping and reason not in ("", "stopped"):
                     error(self, "The stream ended", reason[:1].upper() + reason[1:])
                 self.destroy()
             return False
@@ -4717,16 +4740,22 @@ def client_ui(address=None):
 
         def started(sock, info):
             win = StreamWindow(app, sock, info, address)
-            win.connect("destroy", lambda *_a: stream_closed())
+            win.connect("destroy", lambda *_a: stream_closed(win.retry))
             if done:
                 done(True)
             return False
 
-        def stream_closed():
+        def stream_closed(retry):
             chooser = next((w for w in app.get_windows() if isinstance(w, Chooser)), None)
             if chooser is not None:
                 chooser.show_all()
                 chooser.present()
+            if retry:
+                if chooser:
+                    chooser.connect_to(address)
+                else:
+                    app.hold()
+                    open_stream(None, address, done=lambda ok: app.release())
 
         threading.Thread(target=work, daemon=True).start()
 
