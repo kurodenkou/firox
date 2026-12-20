@@ -185,12 +185,27 @@ def restore(qid):
         info = json.load(fh)
     src = os.path.join(QUARANTINE, qid + ".bin")
     dest = info["path"]
-    if os.path.exists(dest):
-        base, ext = os.path.splitext(dest)
-        dest = f"{base} (restored){ext}"
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    os.chmod(src, 0o600)
-    shutil.move(src, dest)
+    base, ext = os.path.splitext(dest)
+    number = 1
+    while True:
+        try:
+            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            suffix = "restored" if number == 1 else f"restored {number}"
+            dest = f"{base} ({suffix}){ext}"
+            number += 1
+        else:
+            os.close(fd)
+            break
+    try:
+        os.chmod(src, 0o600)
+        shutil.move(src, dest)
+    except OSError:
+        os.unlink(dest)
+        if os.path.lexists(src):
+            os.chmod(src, 0)
+        raise
     os.chmod(dest, info.get("mode", 0o644))
     os.unlink(os.path.join(QUARANTINE, qid + ".json"))
     return dest

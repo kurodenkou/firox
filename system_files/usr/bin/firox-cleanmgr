@@ -149,6 +149,24 @@ def old_protons():
     return [p for p in found[1:] if os.path.isdir(p) and not os.path.islink(p)]
 
 
+def clean_old_protons():
+    freed = 0
+    failures = []
+    for path in old_protons():
+        before = du(path)
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            failures.append(f"{os.path.basename(path)} ({err.strerror or err})")
+        freed += max(0, before - du(path))
+    if failures:
+        raise OSError(f"Removed {human(freed)} from older Proton versions. "
+                      f"Couldn't finish removing {', '.join(failures)}.")
+    return freed
+
+
 def firefox_caches():
     return (glob.glob(os.path.join(CACHE, "mozilla", "firefox", "*", "cache2"))
             + glob.glob(os.path.join(HOME, ".var", "app", "org.mozilla.firefox", "cache", "mozilla", "firefox",
@@ -288,7 +306,7 @@ def items():
              "behind as new ones download for Windows programs. A Steam game set to use one of them by name "
              "would need it again.", "wine-launcher", default=False,
              measure=lambda: sum(du(p) for p in old_protons()),
-             clean=lambda: sum(du(p) - (shutil.rmtree(p, ignore_errors=True) or 0) for p in old_protons())),
+             clean=clean_old_protons),
         Item("runtimes", "Unused app runtimes", "Parts of Flatpak apps that no installed app needs any more, "
              "usually left behind by updates.", "application-x-addon", system=True,
              measure=lambda: sum(size for _r, _i, size in unused_runtimes())),
@@ -498,28 +516,28 @@ def gui():
             free_before = before.f_bavail * before.f_frsize
 
             def work():
+                failures = []
                 for it in [t for t in todo if not t.system]:
                     GLib.idle_add(self.status.set_text, f"Cleaning up {it.title}…")
                     try:
                         it.clean_fn()
                     except Exception as err:  # noqa: BLE001
-                        print(f"firox-cleanmgr: {it.key}: {err}", file=sys.stderr)
+                        failures.append(f"{it.title}: {err}")
                 sys_keys = [t.key for t in todo if t.system]
                 if "runtimes" in sys_keys:       # your own installation needs no password
                     GLib.idle_add(self.status.set_text, "Removing unused app runtimes…")
                     run(["flatpak", "uninstall", "--unused", "--noninteractive", "-y", "--user"], 1800)
                     if not any(i == "system" for _r, i, _s in unused_runtimes()):
                         sys_keys.remove("runtimes")
-                failed = ""
                 if sys_keys:
                     GLib.idle_add(self.status.set_text, "Cleaning up system files (asks for your password)…")
                     me = os.path.realpath(sys.argv[0]) if os.path.exists(sys.argv[0]) else "/usr/bin/firox-cleanmgr"
                     r = run(["pkexec", me, "--system", ",".join(sys_keys)], 3600)
                     if r.returncode in (126, 127):
-                        failed = "The system items were skipped (no password given)."
+                        failures.append("The system items were skipped (no password given).")
                     elif r.returncode != 0:
-                        failed = "Some system items couldn't be cleaned."
-                GLib.idle_add(self.done, free_before, failed)
+                        failures.append("Some system items couldn't be cleaned.")
+                GLib.idle_add(self.done, free_before, " ".join(failures))
             threading.Thread(target=work, daemon=True).start()
 
         def done(self, free_before, failed):
