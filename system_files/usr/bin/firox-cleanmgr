@@ -332,10 +332,11 @@ def clean_system(keys):
     if os.geteuid() != 0:
         print("needs root", file=sys.stderr)
         return 1
-    rc = 0
+    failed = False
     for key in keys:
         if key not in SYSTEM_KEYS:
             continue
+        rc = 0
         if key == "runtimes":
             rc |= run(["flatpak", "uninstall", "--unused", "--noninteractive", "-y", "--system"], 1800).returncode
         elif key == "journal":
@@ -350,8 +351,57 @@ def clean_system(keys):
             rc |= run(["rpm-ostree", "cleanup", "-m"], 600).returncode
         elif key == "rollback":
             rc |= run(["rpm-ostree", "cleanup", "-r"], 600).returncode
-        print(f"done {key}", flush=True)
-    return rc
+        print(f"{'failed' if rc else 'done'} {key}", flush=True)
+        failed |= bool(rc)
+    return int(failed)
+
+
+def cleanup_results(todo, progress):
+    """Run selected categories and preserve individual results across the privilege boundary."""
+    errors = {}
+    before = {}
+    system = []
+    for it in todo:
+        try:
+            before[it.key] = it.measure()
+        except OSError:
+            before[it.key] = None
+        progress(f"Cleaning up {it.title}…")
+        try:
+            if not it.system:
+                it.clean_fn()
+            elif it.key == "runtimes":
+                result = run(["flatpak", "uninstall", "--unused", "--noninteractive", "-y", "--user"], 1800)
+                if result.returncode:
+                    errors[it.key] = result.stderr.strip() or "User runtimes could not be removed."
+                if any(i == "system" for _r, i, _s in unused_runtimes()):
+                    system.append(it.key)
+            else:
+                system.append(it.key)
+        except Exception as err:
+            errors[it.key] = str(err)
+    if system:
+        progress("Cleaning up system files (asks for your password)…")
+        result = run(["pkexec", os.path.realpath(sys.argv[0]), "--system", ",".join(system)], 3600)
+        completed = set(result.stdout.splitlines())
+        for key in system:
+            if f"done {key}" not in completed:
+                errors[key] = ("Skipped (no password given)." if result.returncode in (126, 127)
+                               else "System cleanup failed.")
+    results = []
+    for it in todo:
+        try:
+            remaining = it.measure()
+        except OSError:
+            remaining = None
+        start = before[it.key]
+        freed = max(0, start - remaining) if start is not None and remaining is not None and min(start, remaining) >= 0 else None
+        note = errors.get(it.key, "")
+        retry = bool(note) or remaining not in (0, None)
+        amount = f"{human(freed)} removed" if freed is not None else "Size unavailable"
+        left = f"{human(remaining)} remaining" if remaining is not None and remaining >= 0 else ""
+        results.append((it, " · ".join(filter(None, (amount, left, note))), retry))
+    return results
 
 
 # --------------------------------------------------------------------- UI --
@@ -516,34 +566,26 @@ def gui():
             free_before = before.f_bavail * before.f_frsize
 
             def work():
-                failures = []
-                for it in [t for t in todo if not t.system]:
-                    GLib.idle_add(self.status.set_text, f"Cleaning up {it.title}…")
-                    try:
-                        it.clean_fn()
-                    except Exception as err:  # noqa: BLE001
-                        failures.append(f"{it.title}: {err}")
-                sys_keys = [t.key for t in todo if t.system]
-                if "runtimes" in sys_keys:       # your own installation needs no password
-                    GLib.idle_add(self.status.set_text, "Removing unused app runtimes…")
-                    run(["flatpak", "uninstall", "--unused", "--noninteractive", "-y", "--user"], 1800)
-                    if not any(i == "system" for _r, i, _s in unused_runtimes()):
-                        sys_keys.remove("runtimes")
-                if sys_keys:
-                    GLib.idle_add(self.status.set_text, "Cleaning up system files (asks for your password)…")
-                    me = os.path.realpath(sys.argv[0]) if os.path.exists(sys.argv[0]) else "/usr/bin/firox-cleanmgr"
-                    r = run(["pkexec", me, "--system", ",".join(sys_keys)], 3600)
-                    if r.returncode in (126, 127):
-                        failures.append("The system items were skipped (no password given).")
-                    elif r.returncode != 0:
-                        failures.append("Some system items couldn't be cleaned.")
-                GLib.idle_add(self.done, free_before, " ".join(failures))
+                results = cleanup_results(todo, lambda message: GLib.idle_add(self.status.set_text, message))
+                GLib.idle_add(self.done, free_before, results)
             threading.Thread(target=work, daemon=True).start()
 
-        def done(self, free_before, failed):
+        def done(self, free_before, results):
             after = os.statvfs(HOME)
             freed = max(0, after.f_bavail * after.f_frsize - free_before)
-            self.status.set_text(f"Freed {human(freed)}." + (f" {failed}" if failed else ""))
+            self.status.set_text(f"Freed {human(freed)}.")
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
+                                       text="Cleanup results")
+            dialog.format_secondary_text("\n".join(f"{it.title}: {summary}" for it, summary, _ in results))
+            dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+            retry = [it for it, _, incomplete in results if incomplete]
+            if retry:
+                dialog.add_button("Retry failed items", Gtk.ResponseType.APPLY)
+            response = dialog.run()
+            dialog.destroy()
+            if response == Gtk.ResponseType.APPLY:
+                self.clean(retry)
+                return False
             self.close_b.set_sensitive(True)
             for r in self.store:
                 r[3] = "Calculating…"

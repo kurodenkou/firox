@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 import runpy
+import shutil
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -44,12 +46,13 @@ class FileMaintenanceTests(unittest.TestCase):
         state = {"last_success": 123}
         diagnostics = "unreadable report.txt\npartial transfer"
         with patch.dict(backup["_run_backup"].__globals__, STATE_DIR=str(self.root),
-                        load_conf=lambda: {"DEST": str(self.root)}, dest_available=lambda _: True,
+                        load_conf=lambda: {"DEST": str(self.root)}, destination_problem=lambda *_, **kw: "",
                         excludes=lambda _: [], can_hardlink=lambda _: False, save_state=state.update,
                         rsync=lambda *_: (23, diagnostics)):
             self.assertNotEqual(backup["_run_backup"](True), 0)
         self.assertEqual(state["last_success"], 123)
         self.assertFalse(state["running"])
+        self.assertEqual(state["outcome"], "Partial")
         self.assertIn("Partial backup", state["message"])
         self.assertEqual((self.root / "backup.partial.log").read_text(), diagnostics)
 
@@ -61,3 +64,42 @@ class FileMaintenanceTests(unittest.TestCase):
                 patch("shutil.rmtree", side_effect=[PermissionError("busy"), None]):
             with self.assertRaisesRegex(OSError, "240 bytes.*GE-Proton1"):
                 clean["clean_old_protons"]()
+
+    def test_destination_problems(self):
+        problem = runpy.run_path(str(BIN / "firox-backup"))["destination_problem"]
+        self.assertIn("Disconnected", problem({"DEST": str(self.root / "absent")}))
+        conf = {"DEST": str(self.root)}
+        self.assertEqual(problem(conf), "")
+        with patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            self.assertIn("Read-only", problem(conf))
+        with patch("os.statvfs", return_value=SimpleNamespace(f_flag=0, f_blocks=100, f_bavail=0)):
+            self.assertIn("No free space", problem(conf))
+
+    @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+    def test_restore_previews_preserve_destination(self):
+        backup = runpy.run_path(str(BIN / "firox-backup"))
+        snapshot = self.root / "backup"
+        home = self.root / "home"
+        snapshot.mkdir()
+        home.mkdir()
+        (snapshot / "saved").write_text("backup")
+        (snapshot / "fresh").write_text("new")
+        (home / "saved").write_text("old")
+        with patch.dict(backup["restore_preview"].__globals__, HOME=str(home)):
+            lines = backup["restore_preview"](["rsync", "-a", str(snapshot) + "/", str(home) + "/"])
+            self.assertIn(f"Replace   {home}/saved", lines)
+            self.assertIn(f"Create   {home}/fresh", lines)
+            self.assertFalse((home / "fresh").exists())
+            self.assertEqual((home / "saved").read_text(), "old")
+            target = backup["restore_target"](str(snapshot / "saved"), str(snapshot),
+                                              {str(home / "saved (restored)")})
+            self.assertEqual(target, str(home / "saved (restored 2)"))
+
+    def test_cleanup_retry_includes_only_incomplete_categories(self):
+        clean = runpy.run_path(str(BIN / "firox-cleanmgr"))
+        items = [clean["Item"](name, name, "", "", measure=Mock(side_effect=[100, left]),
+                               clean=Mock()) for name, left in [("complete", 0), ("partial", 30)]]
+        results = clean["cleanup_results"](items, Mock())
+        self.assertEqual([item.key for item, _, retry in results if retry], ["partial"])
+        self.assertIn("70 bytes removed", results[1][1])
+        self.assertIn("30 bytes remaining", results[1][1])

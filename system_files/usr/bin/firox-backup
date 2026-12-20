@@ -150,15 +150,30 @@ def target_root(dest):
     return os.path.join(dest, TOP, machine())
 
 
-def dest_available(conf):
+def destination_problem(conf, mount=False):
     dest = conf.get("DEST")
     if not dest:
-        return False
-    if not os.path.isdir(dest) and conf.get("DEST_URI"):
-        # a network folder: try to mount it again (gvfs remembers passwords)
-        subprocess.run(["gio", "mount", conf["DEST_URI"]], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    return os.path.isdir(dest) and os.access(dest, os.W_OK)
+        return "No backup destination configured"
+    if mount and not os.path.isdir(dest) and conf.get("DEST_URI"):
+        try:
+            subprocess.run(["gio", "mount", conf["DEST_URI"]], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            return f"Could not mount destination: {err}"
+    if not os.path.isdir(dest):
+        return "Disconnected or missing"
+    try:
+        st = os.statvfs(dest)
+        if st.f_flag & os.ST_RDONLY:
+            return "Read-only filesystem"
+        if not os.access(dest, os.W_OK | os.X_OK):
+            return "No write permission"
+        if st.f_blocks and not st.f_bavail:
+            return "No free space"
+    except OSError as err:
+        return str(err)
+    return ""
+
 
 
 def can_hardlink(root):
@@ -284,11 +299,17 @@ def _run_backup(quiet):
     if not conf.get("DEST"):
         print("No backup destination is set.", file=sys.stderr)
         return 2
-    if not dest_available(conf):
-        save_state(last_attempt=time.time(), message="The backup drive isn't connected")
+    problem = destination_problem(conf, mount=True)
+    if problem:
+        save_state(last_attempt=time.time(), outcome="Unavailable",
+                   message=f"{conf.get('DEST_URI') or conf['DEST']}: {problem}")
         return 3
     root = target_root(conf["DEST"])
-    os.makedirs(root, exist_ok=True)
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as err:
+        save_state(last_attempt=time.time(), outcome="Unavailable", message=f"{root}: {err.strerror}")
+        return 3
     exfile = os.path.join(STATE_DIR, "backup.excludes")
     with open(exfile, "w") as fh:
         fh.write("\n".join("/" + e if not e.startswith("*") else e for e in excludes(conf)) + "\n")
@@ -314,7 +335,8 @@ def _run_backup(quiet):
                 # The drive is full: remove the oldest backup and carry on
                 shutil.rmtree(os.path.join(root, snaps.pop(0)), ignore_errors=True)
             if rc not in (0, 24):               # 24: some files vanished meanwhile
-                raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else f"rsync failed ({rc})")
+                raise RuntimeError(f"Insufficient free space at {root}" if out_of_space(err) else
+                                   (err.strip().splitlines()[-1] if err.strip() else f"rsync failed ({rc})"))
             os.rename(partial, os.path.join(root, name))
             mode = "snapshots"
             for old in thin(root, snapshots(root)):
@@ -332,14 +354,16 @@ def _run_backup(quiet):
                 details = os.path.join(STATE_DIR, "backup.partial.log")
                 with open(details, "w", encoding="utf-8") as fh:
                     fh.write(err or "rsync reported a partial transfer (exit 23).")
-                message = f"Partial backup: some files were not copied. See {details}"
-                save_state(running=False, last_attempt=time.time(), mode="latest",
+                reason = f"Insufficient free space at {root}" if out_of_space(err) else "Some files were not copied"
+                message = f"Partial backup: {reason}. See {details}"
+                save_state(running=False, last_attempt=time.time(), mode="latest", outcome="Partial",
                            error=message, message=message)
                 if not quiet:
                     notify("Partial backup", message, "critical")
                 return 1
             if rc not in (0, 24):
-                raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else f"rsync failed ({rc})")
+                raise RuntimeError(f"Insufficient free space at {root}" if out_of_space(err) else
+                                   (err.strip().splitlines()[-1] if err.strip() else f"rsync failed ({rc})"))
             mode = "latest"
             # Older versions are what changed each hour: they're only removed
             # when the drive gets full
@@ -347,14 +371,14 @@ def _run_backup(quiet):
             while low_on_space(root) and vers:
                 shutil.rmtree(os.path.join(root, "Older versions", vers.pop(0)), ignore_errors=True)
     except Exception as e:  # noqa: BLE001
-        save_state(running=False, last_attempt=time.time(), message=f"The backup didn't finish: {e}",
+        save_state(running=False, last_attempt=time.time(), outcome="Failed", message=f"The backup didn't finish: {e}",
                    error=str(e))
         if not quiet:
             notify("Backup didn't finish", str(e), "critical")
         return 1
     first = not load_state().get("last_success")
     save_state(running=False, progress=100, last_success=time.time(), last_attempt=time.time(),
-               mode=mode, error="", message="", duration=time.time() - started)
+               mode=mode, outcome="Complete", error="", message="", duration=time.time() - started)
     if first and not quiet:
         notify("Your first backup is done", "From now on Firox Linux backs up every hour while "
                f"{os.path.basename(conf['DEST']) or conf['DEST']} is connected.")
@@ -390,6 +414,39 @@ def watch():
 
 
 # --------------------------------------------------------------------- UI --
+
+def restore_target(src, snapshot, reserved):
+    rel = os.path.relpath(src, snapshot)
+    dst = os.path.join(HOME, rel)
+    if os.path.lexists(dst) or dst in reserved:
+        base, ext = os.path.splitext(dst)
+        if os.path.isdir(src):
+            base, ext = dst, ""
+        dst = f"{base} (restored){ext}"
+        n = 2
+        while os.path.lexists(dst) or dst in reserved:
+            dst = f"{base} (restored {n}){ext}"
+            n += 1
+    return dst
+
+def restore_preview(args):
+    preview = subprocess.run(args[:2] + ["--dry-run", "--out-format=%i %n"] + args[2:],
+                             capture_output=True, text=True, errors="replace")
+    if preview.returncode:
+        raise OSError(preview.stderr.strip()[-200:])
+    lines = [f"Destination: {HOME}"]
+    for entry in preview.stdout.splitlines():
+        change, _, name = entry.partition(" ")
+        dst = os.path.join(HOME, name)
+        if not os.path.lexists(dst.rstrip("/")):
+            action = "Create"
+        elif change.startswith((">", "c")) and change[1:2] != "d":
+            action = "Replace"
+        else:
+            action = "Update"
+        lines.append(f"{action}   {dst}")
+    return lines
+
 
 def ui(page=None):
     import gi
@@ -440,7 +497,7 @@ def ui(page=None):
             grid.set_border_width(10)
             frame.add(grid)
             self.values = {}
-            for i, key in enumerate(("Back up to", "Last backup", "Oldest backup", "Space")):
+            for i, key in enumerate(("Back up to", "Latest attempt", "Last complete backup", "Oldest backup", "Space")):
                 grid.attach(Gtk.Label(label=key + ":", xalign=0), 0, i, 1, 1)
                 v = Gtk.Label(xalign=0, wrap=True, max_width_chars=44)
                 v.set_hexpand(True)
@@ -448,10 +505,14 @@ def ui(page=None):
                 self.values[key] = v
             self.progress = Gtk.ProgressBar(show_text=True)
             self.progress.set_no_show_all(True)
-            grid.attach(self.progress, 0, 4, 2, 1)
+            grid.attach(self.progress, 0, 5, 2, 1)
             self.msg = Gtk.Label(xalign=0, wrap=True, max_width_chars=60)
             self.msg.set_no_show_all(True)
-            grid.attach(self.msg, 0, 5, 2, 1)
+            grid.attach(self.msg, 0, 6, 2, 1)
+            self.details = Gtk.Button(label="View details")
+            self.details.set_no_show_all(True)
+            self.details.connect("clicked", self.view_details)
+            grid.attach(self.details, 0, 7, 1, 1)
             box.pack_start(frame, False, False, 0)
 
             row = Gtk.Box(spacing=8)
@@ -503,10 +564,20 @@ def ui(page=None):
             self._sync_auto = False
             dest = conf.get("DEST")
             avail = bool(dest) and os.path.isdir(dest)
+            problem = destination_problem(conf)
+            location = conf.get("DEST_URI") or dest
             self.values["Back up to"].set_text(
-                (conf.get("DEST_URI") or dest) + ("" if avail else "  (not connected)") if dest else
-                "Nowhere yet: click Choose where…")
-            self.values["Last backup"].set_text(when(state.get("last_success")).capitalize())
+                f"{location} ({problem})" if location and problem else location or "Choose a destination…")
+            running = state.get("running") and pid_alive(state.get("pid"))
+            outcome = state.get("outcome") or ("Partial" if str(state.get("message")).startswith("Partial backup")
+                                               else "Failed" if state.get("error") else "")
+            attempt = when(state.get("started") if running else state.get("last_attempt")).capitalize()
+            self.values["Latest attempt"].set_text("In progress · " + attempt if running else
+                                                   " · ".join(filter(None, (outcome, attempt))))
+            self.values["Last complete backup"].set_text(when(state.get("last_success")).capitalize())
+            partial = outcome == "Partial" and not running
+            self.details.set_visible(partial)
+            self.b_now.set_label("Retry now" if partial else "Back up now")
             oldest = "-"
             space = "-"
             if avail:
@@ -521,7 +592,6 @@ def ui(page=None):
                     pass
             self.values["Oldest backup"].set_text(oldest)
             self.values["Space"].set_text(space)
-            running = state.get("running") and pid_alive(state.get("pid"))
             self.progress.set_visible(bool(running))
             if running:
                 self.progress.set_fraction((state.get("progress") or 0) / 100)
@@ -552,8 +622,17 @@ def ui(page=None):
             conf["ENABLED"] = "1" if b.get_active() else "0"
             save_conf(conf)
 
+        def view_details(self, _button):
+            try:
+                uri = Gio.File.new_for_path(os.path.join(STATE_DIR, "backup.partial.log")).get_uri()
+                Gio.AppInfo.launch_default_for_uri(uri, None)
+            except GLib.Error as err:
+                dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.CLOSE,
+                                           message_type=Gtk.MessageType.ERROR, text=str(err))
+                dialog.run()
+                dialog.destroy()
+
         def back_up_now(self):
-            save_state(message="")
             subprocess.Popen([sys.argv[0], "run"], start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             GLib.timeout_add(500, lambda: self.refresh() and False)
@@ -729,9 +808,9 @@ def ui(page=None):
             outer.set_border_width(12)
             self.add(outer)
             intro = Gtk.Label(xalign=0, wrap=True)
-            intro.set_markup("<b>Pick a backup, then the files and folders to get back.</b> Restored files "
-                             "go back where they were; if something of the same name is there, the restored "
-                             "copy gets \"(restored)\" in its name.")
+            intro.set_markup("<b>Pick a backup, then preview what to restore.</b> Restore selected keeps "
+                             "existing files and gives copies a new name. Restore everything updates "
+                             "matching paths in your home folder.")
             outer.pack_start(intro, False, False, 0)
             paned = Gtk.Paned()
             outer.pack_start(paned, True, True, 0)
@@ -818,60 +897,101 @@ def ui(page=None):
             self.fill(it, self.files[it][2])
             self.fv.expand_row(path, False)
 
-        def target_for(self, src):
-            rel = os.path.relpath(src, self.current)
-            dst = os.path.join(HOME, rel)
-            if os.path.exists(dst):
-                base, ext = os.path.splitext(dst)
-                if os.path.isdir(src):
-                    base, ext = dst, ""
-                dst = f"{base} (restored){ext}"
-                n = 2
-                while os.path.exists(dst):
-                    dst = f"{base} (restored {n}){ext}"
-                    n += 1
-            return dst
-
         def restore_selected(self):
             model, paths = self.fv.get_selection().get_selected_rows()
             srcs = [model[p][2] for p in paths if model[p][2]]
             if not srcs:
                 self.status.set_text("Select files or folders first.")
                 return
-            done = 0
+            plan = {}
             for src in srcs:
-                dst = self.target_for(src)
+                dst = restore_target(src, self.current, plan)
+                plan[dst] = src
+            lines = []
+            for dst, src in plan.items():
+                rel = os.path.relpath(src, self.current)
+                action = "New name" if dst != os.path.join(HOME, rel) else "Create"
+                lines.append(f"{action}   {rel} → {dst}")
+            if not self.confirm_preview(lines):
+                return
+            done = 0
+            failures = []
+            for dst, src in plan.items():
                 try:
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    if os.path.isdir(src):
+                    if os.path.islink(src):
+                        os.symlink(os.readlink(src), dst)
+                    elif os.path.isdir(src):
                         shutil.copytree(src, dst, symlinks=True)
                     else:
-                        shutil.copy2(src, dst, follow_symlinks=False)
+                        with open(src, "rb") as source, open(dst, "xb") as target:
+                            shutil.copyfileobj(source, target)
+                        shutil.copystat(src, dst)
                     done += 1
                 except OSError as e:
-                    self.status.set_text(f"Couldn't restore {os.path.basename(src)}: {e.strerror}")
-            if done:
-                self.status.set_text(f"Restored {done} item{'s' if done != 1 else ''} to your home folder.")
+                    failures.append(f"{dst}: {e.strerror or e}")
+            self.status.set_text(f"Restored {done} item(s). " + "; ".join(failures))
+
+        def confirm_preview(self, lines):
+            dlg = Gtk.Dialog(title="Preview restore", transient_for=self, modal=True)
+            dlg.set_default_size(740, 420)
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Restore", Gtk.ResponseType.OK)
+            view = Gtk.TextView(editable=False, cursor_visible=False)
+            view.get_buffer().set_text("\n".join(lines))
+            scroll = Gtk.ScrolledWindow()
+            scroll.add(view)
+            dlg.get_content_area().pack_start(scroll, True, True, 0)
+            dlg.show_all()
+            ok = dlg.run() == Gtk.ResponseType.OK
+            dlg.destroy()
+            return ok
 
         def restore_all(self):
             if self.current is None:
                 return
-            dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
-                                    buttons=Gtk.ButtonsType.NONE, text="Restore everything from this backup?")
-            dlg.format_secondary_text("Files from the backup are copied into your home folder, replacing the "
-                                      "versions there. Files that aren't in the backup are left alone.")
-            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
-            dlg.add_button("Restore everything", Gtk.ResponseType.OK)
-            ok = dlg.run() == Gtk.ResponseType.OK
-            dlg.destroy()
-            if not ok:
-                return
-            self.status.set_text("Restoring…")
-            while Gtk.events_pending():
-                Gtk.main_iteration()
-            r = subprocess.run(["rsync", "-a", self.current + "/", HOME + "/"], capture_output=True, text=True)
-            self.status.set_text("Everything was restored." if r.returncode in (0, 24) else
-                                 "Some files couldn't be restored: " + r.stderr.strip()[-200:])
+            args = ["rsync", "-a", self.current + "/", HOME + "/"]
+            self.status.set_text("Checking what would change…")
+            self.set_sensitive(False)
+
+            def preview():
+                try:
+                    lines = restore_preview(args)
+                    GLib.idle_add(self.review_all, args, lines, "")
+                except OSError as err:
+                    GLib.idle_add(self.review_all, args, [], str(err))
+            threading.Thread(target=preview, daemon=True).start()
+
+        def review_all(self, args, lines, error):
+            if not self.get_visible():
+                return False
+            self.set_sensitive(True)
+            if error:
+                self.status.set_text(f"Could not preview restore: {error}")
+            elif len(lines) == 1:
+                self.status.set_text("Your files already match this backup.")
+            elif self.confirm_preview(lines):
+                self.status.set_text("Restoring…")
+                self.set_sensitive(False)
+
+                def restore():
+                    try:
+                        result = subprocess.run(args, capture_output=True, text=True, errors="replace")
+                        message = ("Everything was restored." if result.returncode == 0 else
+                                   "Some files couldn't be restored: " + result.stderr.strip()[-200:])
+                    except OSError as err:
+                        message = f"Restore failed: {err}"
+                    GLib.idle_add(self.restore_finished, message)
+                threading.Thread(target=restore, daemon=True).start()
+            else:
+                self.status.set_text("Restore cancelled.")
+            return False
+
+        def restore_finished(self, message):
+            if self.get_visible():
+                self.status.set_text(message)
+                self.set_sensitive(True)
+            return False
 
         def open_folder(self):
             if self.current:
