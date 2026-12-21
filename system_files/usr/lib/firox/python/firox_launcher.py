@@ -28,7 +28,7 @@ from gi.repository import GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 
 import firox_paths  # noqa: E402
 
-WINDOWS_EXT = (".exe", ".msi", ".bat", ".cmd", ".com")
+WINDOWS_EXT = (".exe", ".msi", ".bat", ".cmd", ".com", ".lnk")
 ICONS = os.path.join(firox_paths.DATA, "icons", "firox-launchers")
 APPS = os.path.join(firox_paths.DATA, "applications")
 
@@ -116,11 +116,16 @@ def exe_icon(path):
     return dest
 
 
-def entry_text(name, program, args="", terminal=False, icon=None):
+def private_prefix(program):
+    key = hashlib.sha256(os.fsencode(os.path.realpath(program))).hexdigest()[:16]
+    return os.path.join(firox_paths.DATA, "firox", "windows-prefixes", safe_filename(default_name(program)) + "-" + key)
+
+
+def entry_text(name, program, args="", terminal=False, icon=None, prefix=None):
     kind = kind_of(program) or "program"
     argv = split_args(args)
     if kind == "windows":
-        cmd = ["firox-windows", program] + argv
+        cmd = ["firox-windows"] + (["--prefix", prefix] if prefix else []) + [program] + argv
         icon = icon or exe_icon(program) or "wine-launcher"
     elif kind == "script" and not os.access(program, os.X_OK):
         cmd = ["/bin/sh", program] + argv
@@ -212,10 +217,10 @@ def set_launcher_name(path, name, rename_file=True):
     return path
 
 
-def write_launcher(folder, name, program, args="", terminal=False, start_menu=False):
+def write_launcher(folder, name, program, args="", terminal=False, start_menu=False, prefix=None):
     """Write NAME.desktop in folder (and in the Start menu if asked); returns
     the paths written."""
-    text, kind = entry_text(name, program, args, terminal)
+    text, kind = entry_text(name, program, args, terminal, prefix=prefix)
     os.makedirs(folder, exist_ok=True)
     paths = [unique(folder, safe_filename(name), ".desktop")]
     if start_menu:
@@ -293,6 +298,8 @@ class LauncherDialog(Gtk.Dialog):
         self.terminal = Gtk.CheckButton.new_with_mnemonic("Run in a _terminal window")
         self.terminal.set_tooltip_text("For command-line programs and scripts, so you can see what they print")
         box.pack_start(self.terminal, False, False, 0)
+        self.private = Gtk.CheckButton(label="Use a separate C: drive for this program")
+        box.pack_start(self.private, False, False, 0)
         self.menu = Gtk.CheckButton.new_with_mnemonic("Also add it to the _Start menu")
         box.pack_start(self.menu, False, False, 0)
         self.show_all()
@@ -349,6 +356,7 @@ class LauncherDialog(Gtk.Dialog):
             elif path:
                 text = "That isn't a file you can run." if os.path.exists(path) else "There's no file there."
             self.kind_label.set_text(text)
+            self.private.set_visible(kind == "windows")
             self.terminal.set_visible(kind in ("script", "program"))
             if icon:
                 try:
@@ -370,7 +378,8 @@ class LauncherDialog(Gtk.Dialog):
             try:
                 paths = write_launcher(self.folder, self.name.get_text().strip(), program,
                                        self.args.get_text(), self.terminal.get_active() and
-                                       self.terminal.get_visible(), self.menu.get_active())
+                                       self.terminal.get_visible(), self.menu.get_active(),
+                                       private_prefix(program) if self.private.get_visible() and self.private.get_active() else None)
                 break
             except OSError as err:
                 msg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,

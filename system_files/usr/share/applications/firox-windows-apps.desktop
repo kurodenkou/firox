@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Installed Windows Apps
+Comment=Find and launch apps from the Windows Start Menu
+Exec=firox-windows --apps
+Icon=wine-launcher
+Categories=Utility;X-Firox-Windows;
+Terminal=false

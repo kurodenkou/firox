@@ -49,6 +49,7 @@ import firox_wallpaper  # noqa: E402
 
 # (icon, title, description, argv). Shown in alphabetical order of title.
 APPLETS = [
+    ("wine-launcher", "Windows Programs", "Installed apps, Proton version, C: drive, Wine settings and recent logs", ["firox-windows", "--panel"]),
     ("preferences-desktop-display", "Display", "Main display, resolution, scaling and multiple monitors",
      ["@display"]),
     ("preferences-desktop-screensaver", "Screen Saver", "Fish Tank, Matrix, Bonsai and more when idle",

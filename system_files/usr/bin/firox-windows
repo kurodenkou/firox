@@ -5,6 +5,9 @@ firox-windows: run Windows programs (.exe, .msi, .bat) with Proton-GE.
     firox-windows PROGRAM.exe [ARGS...]   run it (double-click in Firox
                                           Explorer or on the desktop, or
                                           ./PROGRAM.exe in a terminal)
+    firox-windows --panel                 Windows Programs settings and tools
+    firox-windows --prefix PATH PROGRAM   run in the specified C: drive
+    firox-windows --apps                  browse installed Windows Start Menu shortcuts
     firox-windows --c-drive               open the C: drive in Firox Explorer
     firox-windows --winecfg               Wine's settings for the C: drive
     firox-windows --winetricks VERB...    install Windows components (fonts,
@@ -45,10 +48,15 @@ also runs Windows programs marked runnable through this
 (/usr/lib/binfmt.d/firox-windows.conf).
 """
 
+import fcntl
 import glob
+import hashlib
+import tempfile
+from pathlib import Path
 import json
 import os
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -128,10 +136,18 @@ def host_wanted(env):
             and os.path.isfile(SLEEPER))
 
 
+def host_state():
+    prefix = os.path.realpath(environment()["WINEPREFIX"])
+    if prefix == os.path.realpath(PREFIX):
+        return HOST_STATE
+    key = hashlib.sha256(os.fsencode(prefix)).hexdigest()[:16]
+    return os.path.join(STATE, "firox", "windows-host-" + key + ".json")
+
+
 def read_host():
     """The running host's record, or None."""
     try:
-        with open(HOST_STATE) as fh:
+        with open(host_state()) as fh:
             data = json.load(fh)
         os.kill(int(data["pid"]), 0)
         return data
@@ -140,17 +156,24 @@ def read_host():
 
 
 def write_host(data):
-    os.makedirs(os.path.dirname(HOST_STATE), exist_ok=True)
-    tmp = HOST_STATE + ".tmp"
+    os.makedirs(os.path.dirname(host_state()), exist_ok=True)
+    tmp = host_state() + f".{os.getpid()}.tmp"
     with open(tmp, "w") as fh:
         json.dump(data, fh)
-    os.replace(tmp, HOST_STATE)
+    os.replace(tmp, host_state())
 
 
 def host(at_login=False):
     """firox-windows --host: run the stand-in until logout."""
     env = environment()
     if not shutil.which(UMU) or not host_wanted(env) or shared_container(env) or read_host():
+        return 0
+    os.makedirs(os.path.dirname(host_state()), exist_ok=True)
+    host_lock = open(host_state() + ".lock", "a")
+    try:
+        fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        host_lock.close()
         return 0
     if at_login and env["PROTONPATH"] in ("GE-Proton", "UMU-Proton") and first_run():
         return 0                       # never start a 1 GB download at login
@@ -160,7 +183,7 @@ def host(at_login=False):
     except Exception:  # noqa: BLE001
         bus = None
     os.makedirs(LOGS, exist_ok=True)
-    log = open(os.path.join(LOGS, "windows-host.log"), "w")
+    log = open(os.path.join(LOGS, Path(host_state()).stem + ".log"), "w")
     log.write(f"firox-windows --host: {UMU} {SLEEPER}\n  WINEPREFIX={env['WINEPREFIX']} "
               f"PROTONPATH={env['PROTONPATH']}\n\n")
     log.flush()
@@ -182,7 +205,7 @@ def host(at_login=False):
             except subprocess.TimeoutExpired:
                 continue
         try:
-            os.unlink(HOST_STATE)
+            os.unlink(host_state())
         except OSError:
             pass
         sys.exit(0)
@@ -199,13 +222,13 @@ def host(at_login=False):
         if bus is not None and bus.is_closed():           # logged out
             stop()
     try:
-        os.unlink(HOST_STATE)
+        os.unlink(host_state())
     except OSError:
         pass
     return proc.returncode or 0
 
 
-def ensure_host(env):
+def ensure_host(env, progress=None):
     """Make sure the stand-in is running before a program starts; True once
     its container is up."""
     if not host_wanted(env):
@@ -222,6 +245,8 @@ def ensure_host(env):
         time.sleep(1)
     deadline = time.time() + 1800          # the first run downloads Proton-GE and the runtime
     while time.time() < deadline:
+        if progress:
+            progress()
         if shared_container(env):
             return True
         if not read_host():
@@ -253,7 +278,7 @@ def tty():
     return sys.stdin.isatty() and sys.stderr.isatty()
 
 
-def dialog(kind, title, text, ok="OK"):
+def dialog(kind, title, text, ok="OK", log=None):
     """A GTK dialog ("question" returns True for ok; "error", "info"). With
     no display, it's printed instead (and a question counts as no)."""
     if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
@@ -282,7 +307,12 @@ def dialog(kind, title, text, ok="OK"):
         dlg.set_default_response(Gtk.ResponseType.CANCEL)
     else:
         dlg.add_button("OK", Gtk.ResponseType.OK)
-    answer = dlg.run() == Gtk.ResponseType.OK
+    if log:
+        dlg.add_button("Open log", 1)
+    response = dlg.run()
+    if log and response == 1:
+        subprocess.Popen(["xdg-open", log])
+    answer = response == Gtk.ResponseType.OK
     dlg.destroy()
     # Let GTK take the window off the screen now: otherwise it stays up
     # until this process ends, which is when the Windows program closes
@@ -299,14 +329,197 @@ def notify(title, text):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def installed_apps(prefix):
+    """Read Windows Start Menu entries without scanning application binaries."""
+    drive = Path(prefix) / "drive_c"
+    relative = Path("Microsoft/Windows/Start Menu/Programs")
+    roots = [drive / "ProgramData" / relative]
+    roots.extend(sorted((drive / "users").glob("*/AppData/Roaming/" + str(relative))))
+    apps = {}
+    for root in roots:
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
+            for name in sorted(files):
+                path = Path(folder) / name
+                if path.suffix.lower() == ".lnk" and path.is_file():
+                    label = path.relative_to(root).with_suffix("").as_posix()
+                    apps.setdefault(label.casefold(), (label, str(path)))
+    return [apps[key] for key in sorted(apps)]
+
+
+def browse_apps(panel=False):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    window = Gtk.Window(title="Windows Programs" if panel else "Installed Windows Apps")
+    window.set_icon_name("wine-launcher")
+    window.set_default_size(480, 420)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+    window.add(box)
+    me = os.path.abspath(sys.argv[0])
+    if panel:
+        details = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        box.pack_start(details, False, False, 0)
+        tools = Gtk.Box(spacing=6)
+        box.pack_start(tools, False, False, 0)
+        for label, flag in (("Open C: drive", "--c-drive"), ("Wine settings", "--winecfg"),
+                            ("Recent logs", "--logs")):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _, arg=flag: subprocess.Popen([me, arg]))
+            tools.add(button)
+    search = Gtk.SearchEntry(placeholder_text="Search installed apps")
+    box.pack_start(search, False, False, 0)
+    store = Gtk.ListStore(str, str, str)
+    visible = store.filter_new()
+    visible.set_visible_func(lambda model, it, _data:
+                             search.get_text().casefold() in model[it][0].casefold())
+    view = Gtk.TreeView(model=visible, headers_visible=False)
+    view.append_column(Gtk.TreeViewColumn("Program", Gtk.CellRendererText(), text=0))
+    scroll = Gtk.ScrolledWindow()
+    scroll.add(view)
+    box.pack_start(scroll, True, True, 0)
+    status = Gtk.Label(xalign=0, wrap=True)
+    box.pack_start(status, False, False, 0)
+    buttons = Gtk.Box(spacing=8)
+    box.pack_start(buttons, False, False, 0)
+    refresh = Gtk.Button(label="Refresh")
+    launch = Gtk.Button(label="Launch")
+    buttons.pack_start(refresh, False, False, 0)
+    buttons.pack_end(launch, False, False, 0)
+    selection = view.get_selection()
+
+    def update(*_):
+        visible.refilter()
+        if len(visible):
+            selection.select_path(0)
+        status.set_text("" if len(visible) else "No matching apps." if len(store) else
+                        "No Windows Start Menu shortcuts found. Install an app and choose Refresh.")
+
+    def reload(*_):
+        store.clear()
+        shared = environment()["WINEPREFIX"]
+        prefixes = [shared] + sorted(glob.glob(os.path.join(DATA, "firox", "windows-prefixes", "*")))
+        for prefix in dict.fromkeys(prefixes):
+            for label, path in installed_apps(prefix):
+                if prefix != shared:
+                    label += " (" + Path(prefix).name.rsplit("-", 1)[0] + ")"
+                store.append((label, path, prefix))
+        if panel:
+            details.set_text(subprocess.check_output([me, "--status"], text=True).strip())
+        update()
+
+    def open_selected(*_):
+        model, it = selection.get_selected()
+        if it is not None:
+            subprocess.Popen([me, "--prefix", model[it][2], model[it][1]], start_new_session=True)
+
+    selection.connect("changed", lambda sel: launch.set_sensitive(sel.count_selected_rows() > 0))
+    launch.set_sensitive(False)
+    refresh.connect("clicked", reload)
+    search.connect("search-changed", update)
+    search.connect("activate", open_selected)
+    launch.connect("clicked", open_selected)
+    view.connect("row-activated", open_selected)
+    window.connect("destroy", Gtk.main_quit)
+    reload()
+    window.show_all()
+    search.grab_focus()
+    Gtk.main()
+    return 0
+
+
 def command(path, args):
     """What to ask umu to run for this file."""
     low = path.lower()
+    if low.endswith(".lnk"):
+        return ["start.exe", "/unix", path] + args
     if low.endswith(".msi"):
         return ["msiexec", "/i", path] + args
     if low.endswith((".bat", ".cmd")):
         return ["cmd", "/c", path] + args
     return [path] + args
+
+
+def launch_log(name):
+    os.makedirs(LOGS, exist_ok=True)
+    stem = os.fsdecode(os.fsencode(name)[:80]).encode("utf-8", "replace").decode()
+    return tempfile.NamedTemporaryFile(mode="w", dir=LOGS, delete=False, suffix=".log",
+                                      prefix=time.strftime("run-%Y%m%d-%H%M%S-") + f"{time.time_ns() % 1_000_000_000:09d}-{stem}-")
+
+
+def prune_logs():
+    # Open launches hold a lock. Only completed launches count towards the limit.
+    kept = 0
+    for path in sorted(Path(LOGS).glob("run-*.log"), reverse=True):
+        try:
+            with path.open() as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                kept += 1
+                if kept > 30:
+                    path.unlink()
+        except OSError:
+            continue
+
+
+class SetupProgress:
+    def __init__(self):
+        self.message = ""
+        self.proc = None
+        if shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            self.proc = subprocess.Popen(["zenity", "--progress", "--pulsate", "--auto-close",
+                                          "--no-cancel", "--title=Getting Windows programs ready",
+                                          "--text=Checking Proton and the Steam Linux Runtime…"],
+                                         stdin=subprocess.PIPE, text=True)
+
+    def update(self, message=None):
+        if not self.proc or self.proc.poll() is not None:
+            return
+        if message is None:
+            message = ("Preparing Proton and the Steam Linux Runtime (first download is about 1 GB)…"
+                       if first_run() else "Starting the Windows host…")
+        if message != self.message:
+            self.message = message
+            try:
+                self.proc.stdin.write("# " + message + "\n")
+                self.proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait()
+
+
+def offer_shortcuts(entries, prefix):
+    if not entries:
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/firox/python"))
+    import firox_launcher
+    from gi.repository import Gtk
+    dlg = Gtk.Dialog(title="Add installed apps to the Start menu")
+    dlg.add_button("Skip", Gtk.ResponseType.CANCEL)
+    dlg.add_button("Add selected", Gtk.ResponseType.OK)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=10)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_size_request(380, 220)
+    scroll.add(box)
+    dlg.get_content_area().add(scroll)
+    choices = []
+    for label, path in entries:
+        check = Gtk.CheckButton(label=label)
+        box.add(check)
+        choices.append((check, label, path))
+    dlg.show_all()
+    if dlg.run() == Gtk.ResponseType.OK:
+        for check, label, path in choices:
+            if check.get_active():
+                try:
+                    firox_launcher.write_launcher(firox_launcher.APPS, Path(label).name, path, prefix=prefix)
+                except OSError as error:
+                    dialog("error", "Could not add shortcut", str(error))
+    dlg.destroy()
 
 
 def run(path, args):
@@ -334,11 +547,10 @@ def run(path, args):
     argv = [UMU] + command(path, args)
     cwd = os.path.dirname(path)
     downloading = first_run()
-    if downloading and not tty():
-        notify("Getting Windows programs ready",
-               f"“{name}” will start in a few minutes: Proton-GE and the Steam Linux Runtime are "
-               "downloading (about 1 GB). This only happens once.")
-    hosted = ensure_host(env)
+    progress = SetupProgress() if downloading and not tty() else None
+    if progress:
+        progress.update()
+    hosted = ensure_host(env, progress.update if progress else None)
     if hosted:
         data = read_host()
         for _ in range(20):                       # the host notes its Proton just after its container is up
@@ -348,6 +560,10 @@ def run(path, args):
             data = read_host()
         if data and data.get("proton") and env["PROTONPATH"] in ("GE-Proton", "UMU-Proton"):
             env["PROTONPATH"] = data["proton"]      # the host's Proton, not a newer download
+    prefix = env["WINEPREFIX"]
+    watch_shortcuts = name.lower().endswith((".exe", ".msi")) and bool(
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    before = set(installed_apps(prefix)) if watch_shortcuts else set()
     if tty():
         if hosted:
             print(f"firox-windows: {name} runs in the shared Windows container; other Windows programs "
@@ -357,32 +573,56 @@ def run(path, args):
                   "after it will run in.\n  This terminal keeps going until all of them have closed, "
                   "even after this program does;\n  Ctrl+C or closing the terminal stops them all.",
                   file=sys.stderr)
-        os.chdir(cwd)
-        os.execvpe(UMU, argv, env)
-    os.makedirs(LOGS, exist_ok=True)
-    log = os.path.join(LOGS, name + ".log")
-    with open(log, "w") as out:
+        # script keeps a terminal attached to interactive Windows programs and
+        # records the session's output with the same retention as desktop runs.
+        with launch_log(name) as out:
+            fcntl.flock(out, fcntl.LOCK_EX)
+            code = subprocess.call(["script", "--quiet", "--return", "--flush", "--command",
+                                    shlex.join(argv), out.name], env=dict(env, SHELL="/bin/sh"), cwd=cwd)
+        if code == 0 and watch_shortcuts:
+            offer_shortcuts(sorted(set(installed_apps(prefix)) - before), prefix)
+        prune_logs()
+        return code
+    with launch_log(name) as out:
+        log = out.name
+        fcntl.flock(out, fcntl.LOCK_EX)
         out.write(f"firox-windows: {' '.join(argv)}\n  WINEPREFIX={env['WINEPREFIX']} "
                   f"PROTONPATH={env['PROTONPATH']} GAMEID={env['GAMEID']} "
                   f"PROTON_ENABLE_WAYLAND={env['PROTON_ENABLE_WAYLAND']}\n\n")
         out.flush()
         started = time.time()
         try:
-            code = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                  stderr=subprocess.STDOUT).returncode
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT)
+            if progress:
+                while proc.poll() is None and first_run() and not hosted:
+                    progress.update()
+                    time.sleep(0.5)
+                progress.update("Starting the Windows program…")
+                time.sleep(0.5)
+                progress.close()
+                progress = None
+            code = proc.wait()
         except OSError as err:
-            code, msg = 127, str(err)
-            out.write(msg + "\n")
+            code = 127
+            out.write(str(err) + "\n")
+        finally:
+            if progress:
+                progress.close()
     took = time.time() - started
     # Failed quickly (not counting a first-run download): say why
     if code not in (0, None) and (took < 120 or downloading):
         try:
-            with open(log, errors="replace") as fh:
-                tail = fh.read()[-1800:].strip()
+            with open(log, "rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 8192))
+                tail = fh.read().decode(errors="replace")[-1800:].strip()
         except OSError:
             tail = ""
         dialog("error", f"“{name}” didn't start",
-               f"It stopped with code {code}. The last lines it wrote:\n\n{tail}\n\nThe whole log: {log}")
+               f"It stopped with code {code}. The last lines it wrote:\n\n{tail}\n\nThe whole log: {log}", log=log)
+    if code == 0 and watch_shortcuts:
+        offer_shortcuts(sorted(set(installed_apps(prefix)) - before), prefix)
+    prune_logs()
     return code or 0
 
 
@@ -419,6 +659,18 @@ def main():
     if not args or args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0 if args else 2
+    if args[0] == "--prefix":
+        if len(args) < 3:
+            print("Usage: firox-windows --prefix PATH PROGRAM", file=sys.stderr)
+            return 2
+        os.environ["WINEPREFIX"] = os.path.abspath(os.path.expanduser(args[1]))
+        args = args[2:]
+    if args[0] in ("--apps", "--panel"):
+        return browse_apps(panel=args[0] == "--panel")
+    if args[0] == "--logs":
+        os.makedirs(LOGS, exist_ok=True)
+        subprocess.Popen(["firox-explorer", LOGS])
+        return 0
     if args[0] == "--status":
         return status()
     if args[0] == "--host":
