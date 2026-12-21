@@ -41,6 +41,7 @@
 
 <ul class="toc">
     <li><a href="#everyday-tasks">Everyday desktop tasks</a></li>
+    <li><a href="#windows-programs">Windows programs and Proton</a></li>
     <li><a href="#ujust">ujust commands</a></li>
     <li><a href="#customising">Customising</a></li>
     <li><a href="#building">Building and signing</a></li>
@@ -61,6 +62,23 @@
 <p>Open Settings and type “screen turns off”, “text too small” or “change where backups go”. Press Enter to open the first match, or select another result.</p>
 <h3>Reconnect a stream</h3>
 <p>If a running Firox Stream session loses its connection, the Linux, browser and Android clients count down five seconds and try the same host again. Choose Cancel during the countdown to stay disconnected.</p>
+
+<h2 id="windows-programs">Windows programs and Proton</h2>
+<h3>Install a program and find it again</h3>
+<p>Double-click the Windows <code>.exe</code> or <code>.msi</code> in Explorer. The first graphical launch shows progress while Firox prepares Proton-GE and the Steam Linux Runtime. When an installer creates Windows Start Menu shortcuts, select the ones you want in Firox’s Start menu.</p>
+<p>Open <b>Start → All Programs → Windows Programs → Installed Windows Apps</b> to search those shortcuts. Click <b>Refresh</b> if you installed something while the list was open. For a portable executable, right-click the desktop, choose <b>New → Launcher…</b>, and browse to the file. Tick <b>Use a separate C: drive for this program</b> if it needs its own Windows settings.</p>
+<h3>Try a different Proton build</h3>
+<ol>
+    <li>Open <b>Settings → Windows Programs</b>. Select the app and click <b>Compatibility…</b>, or use <b>Configure a file…</b> for an executable. The dialog shows the program path and its current C: drive.</li>
+    <li>Choose an installed <b>Proton version</b>. You can also choose Wayland or XWayland for the window system, and DXVK or WineD3D for apps that use Direct3D 9–11.</li>
+    <li>Close programs writing to that C: drive. Click <b>Test with selected version…</b> to copy the drive and run the app. Changes inside the copied drive stay there. Linked home folders and files outside it remain shared.</li>
+    <li>Close the test app. Choose <b>Keep</b> to use the tested drive on future launches of that shortcut or executable. Choose <b>Cancel</b> to discard the trial and keep the previous setup.</li>
+</ol>
+<p>If you already know which settings you want, <b>Apply</b> saves them on a copied drive without a trial launch. Disk Cleanup preserves pinned builds. To return the app to automatic Proton and graphics selection, choose <b>Reset to defaults</b>, then <b>Apply</b>.</p>
+<h3>Diagnose a launch or install a missing component</h3>
+<p>In <b>Compatibility…</b>, choose <b>Run compatibility check</b>. Compare the selected Proton version with the build used by the running host, then check the GPU, driver, and separate 32-bit and 64-bit Vulkan results. Use <b>Open log</b> if a launch log is available. The main panel’s <b>Recent logs</b> opens the log folder. Firox keeps the last 30 completed launch logs.</p>
+<p>For fonts or a Windows runtime, choose <b>Manage components…</b> in the app’s compatibility window. Check the displayed drive path before clicking <b>Install</b>. Installation history is recorded per drive. The main panel’s <b>Components…</b> button opens the manager for the shared drive.</p>
+<p>From a terminal, <code>firox-windows --apps</code> opens the launcher. Use <code>firox-windows --compat "/path/to/program.exe"</code> for its settings or <code>firox-windows --check "/path/to/program.exe"</code> for a text report. If the launcher uses a custom drive, put <code>--prefix "/path/to/drive"</code> before the command option.</p>
 
 <h2 id="ujust"><code>ujust</code> commands</h2>
 <p>Type these in the Command Prompt. Run <code>ujust</code> on its own to list everything.</p>

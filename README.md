@@ -6,6 +6,7 @@ A desktop Linux built on [Universal Blue](https://universal-blue.org/) (Fedora A
 
 - **A Wayland desktop laid out like the classic XP desktop:** a taskbar with a **firox** button, a two-column Start menu, Quick Launch, desktop icons, its own file manager and Settings. It comes in three looks: [Modern, Classic and Glass](https://firoxlinux.com/looks.html).
 - **Web apps as real apps,** with Firefox and [PWAsForFirefox](https://pwasforfirefox.filips.si/).
+- **Windows apps with Proton-GE.** Find installed apps in Start, pin a working Proton build, or try another on a copy of the app’s C: drive. [Windows programs guide](docs/guide.html#windows-programs)
 - **Android apps** with [Waydroid](https://waydro.id/).
 - **Updates that can't break your computer:** each update is a complete new version of the system, switched to when you restart, and System Restore takes you back if one misbehaves.
 

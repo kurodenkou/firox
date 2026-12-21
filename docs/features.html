@@ -443,15 +443,15 @@
     <p class="tech">firox-hud (MangoHud inside the game, styled and switched on by Firox)</p>
 </div>
 <div class="card">
-    <h3>Windows programs</h3>
-    <p>Double-click a <code>.exe</code> or <code>.msi</code> and it runs with <b>Proton-GE</b>, the community build of the technology Steam uses for Windows games.</p>
+    <h3 id="windows-programs">Windows programs</h3>
+    <p>Open a Windows executable or MSI installer from Explorer, the desktop or a terminal. Firox shows setup progress during the first graphical launch while it prepares Proton-GE and the Steam Linux Runtime.</p>
 <ul>
-    <li><b>Always the newest:</b> Proton-GE downloads the first time (with the Steam Linux Runtime, about 1 GB), and newer releases download by themselves.</li>
-    <li><b>One C: drive</b> shared by your Windows programs, with <code>winetricks</code> for extra Windows components.</li>
-    <li><b>Works anywhere:</b> Firox Explorer, the desktop, or <code>./setup.exe</code> in a terminal.</li>
-    <li><b>Launchers:</b> right-click the desktop → New → Launcher… for a shortcut with the program's own icon, also in the Start menu's Windows Programs folder if you like.</li>
+    <li><b>Installed Windows Apps</b> finds the Start Menu shortcuts created by installers. You can also create a desktop launcher with the program’s own icon.</li>
+    <li><b>Per-app compatibility</b> lets you pin an installed Proton build, choose Wayland or XWayland, and switch between DXVK and WineD3D for Direct3D 9–11. Disk Cleanup keeps pinned builds.</li>
+    <li><b>Test a build</b> on a copy of the C: drive. Keep the tested drive for future launches or discard it.</li>
+    <li><b>Windows Programs settings</b> brings together Wine settings, per-drive component installation, graphics diagnostics and recent launch logs.</li>
 </ul>
-    <p class="tech">firox-windows (umu-launcher with PROTONPATH=GE-Proton; binfmt_misc for the terminal)</p>
+    <p><a href="guide.html#windows-programs">Using Windows programs in Firox →</a></p>
 </div>
 <div class="card">
     <h3>System Information</h3>
