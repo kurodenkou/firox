@@ -300,12 +300,20 @@ class LauncherDialog(Gtk.Dialog):
         box.pack_start(self.terminal, False, False, 0)
         self.private = Gtk.CheckButton(label="Use a separate C: drive for this program")
         box.pack_start(self.private, False, False, 0)
+        self.compat = Gtk.Button(label="Proton compatibility…")
+        self.compat.connect("clicked", self.configure_proton)
+        box.pack_start(self.compat, False, False, 0)
         self.menu = Gtk.CheckButton.new_with_mnemonic("Also add it to the _Start menu")
         box.pack_start(self.menu, False, False, 0)
         self.show_all()
         if program:
             self.program.set_text(program)
         self.update()
+
+    def configure_proton(self, _button):
+        program = os.path.abspath(os.path.expanduser(self.program.get_text().strip()))
+        prefix = ["--prefix", private_prefix(program)] if self.private.get_active() else []
+        subprocess.Popen(["firox-windows", *prefix, "--compat", program, *split_args(self.args.get_text())])
 
     def browse(self):
         dlg = Gtk.FileChooserDialog(title="Choose a program", transient_for=self,
@@ -357,6 +365,7 @@ class LauncherDialog(Gtk.Dialog):
                 text = "That isn't a file you can run." if os.path.exists(path) else "There's no file there."
             self.kind_label.set_text(text)
             self.private.set_visible(kind == "windows")
+            self.compat.set_visible(kind == "windows")
             self.terminal.set_visible(kind in ("script", "program"))
             if icon:
                 try:

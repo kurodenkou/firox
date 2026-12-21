@@ -62,3 +62,51 @@ class WindowsPrograms(unittest.TestCase):
         logs = list(Path(self.runner["LOGS"]).glob("run-*.log"))
         self.assertEqual(len(logs), 2)
         self.assertTrue(all("argument with spaces" in p.read_text() for p in logs))
+
+    def test_trial_drive_links_keep_or_discard_and_cleanup(self):
+        profiles = self.runner["profiles"]
+        source = self.root / "source"
+        source.mkdir()
+        (source / "original").write_text("before")
+        (source / "absolute").symlink_to(source / "original")
+        (source / "relative").symlink_to("../source/original")
+        (source / "pfx").symlink_to(".")
+        program = str(source / "app.exe")
+        builds = Path(self.runner["PROTONS"])
+        build = builds / "GE-Proton1"
+        build.mkdir(parents=True)
+        (build / "proton").touch()
+        (builds / "GE-Proton2").mkdir()
+        cleanup = runpy.run_path(str(USR / "bin/firox-cleanmgr"))
+        options = {"build": str(build), "display": "XWayland", "renderer": "WineD3D"}
+        trial = profiles.copy_drive(source, options)
+        self.assertNotIn(str(build), cleanup["old_protons"]())
+        (trial / "relative").write_text("after")
+        self.assertEqual((trial / "absolute").read_text(), "after")
+        self.assertEqual((source / "original").read_text(), "before")
+        self.assertEqual((trial / "pfx").resolve(), trial)
+        self.assertEqual(profiles.current(program, source), str(source))
+        profiles.save(program, source, source, trial)
+        self.assertFalse((trial.parent / "pending.json").exists())
+        self.assertNotIn(str(build), cleanup["old_protons"]())
+        self.assertEqual(profiles.mapped(program, source, trial), str(trial / "app.exe"))
+        env = profiles.apply_env({}, trial)
+        self.assertEqual((env["PROTONPATH"], env["PROTON_ENABLE_WAYLAND"], env["PROTON_USE_WINED3D"]),
+                         (str(build), "0", "1"))
+        automatic = profiles.copy_drive(trial, {})
+        with self.assertRaises(ValueError):
+            profiles.save(program, source, source, automatic)
+        profiles.save(program, source, trial, automatic)
+        self.assertIn(str(build), cleanup["old_protons"]())
+        self.assertEqual(profiles.apply_env({}, automatic), {"WINEPREFIX": str(automatic)})
+
+    def test_report_only_uses_observed_build_and_handles_absent_probes(self):
+        log = self.root / "host.log"
+        log.write_text("Starting umu")
+        self.assertEqual(self.runner["observed_proton"](log, "GE-Proton"), "")
+        log.write_text("INFO: Running 'GE-Proton7' using runtime 'steamrt4'")
+        self.assertEqual(Path(self.runner["observed_proton"](log, "GE-Proton")).name, "GE-Proton7")
+        with patch("shutil.which", return_value=None):
+            result = self.runner["profiles"].vulkan_report(self.root)
+        self.assertIn("32-bit Vulkan: unverified", result)
+        self.assertIn("64-bit Vulkan: unverified", result)

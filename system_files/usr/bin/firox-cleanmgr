@@ -35,6 +35,9 @@ import os
 import shutil
 import subprocess
 import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib/firox/python"))
+import firox_proton
+
 import threading
 import time
 
@@ -146,7 +149,8 @@ def old_protons():
     import re
     found = glob.glob(os.path.join(DATA, "Steam", "compatibilitytools.d", "GE-Proton*"))
     found.sort(key=lambda p: [int(n) for n in re.findall(r"\d+", os.path.basename(p))], reverse=True)
-    return [p for p in found[1:] if os.path.isdir(p) and not os.path.islink(p)]
+    pinned = firox_proton.protected()
+    return [p for p in found[1:] if os.path.isdir(p) and not os.path.islink(p) and os.path.realpath(p) not in pinned]
 
 
 def clean_old_protons():
@@ -155,7 +159,10 @@ def clean_old_protons():
     for path in old_protons():
         before = du(path)
         try:
-            shutil.rmtree(path)
+            with firox_proton.lock():
+                if path not in old_protons():
+                    continue
+                shutil.rmtree(path)
         except FileNotFoundError:
             pass
         except OSError as err:
@@ -303,7 +310,7 @@ def items():
              "kept what you need from it.", "folder-downloads", default=False,
              measure=lambda: du(dl), clean=lambda: remove_contents(dl)),
         Item("protons", "Older Proton-GE versions", "Proton-GE versions older than the newest one, left "
-             "behind as new ones download for Windows programs. A Steam game set to use one of them by name "
+             "behind as new ones download for Windows programs. Pinned builds and running Firox hosts are kept. A Steam game set to use one of them by name "
              "would need it again.", "wine-launcher", default=False,
              measure=lambda: sum(du(p) for p in old_protons()),
              clean=clean_old_protons),

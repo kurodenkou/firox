@@ -5,6 +5,9 @@ firox-windows: run Windows programs (.exe, .msi, .bat) with Proton-GE.
     firox-windows PROGRAM.exe [ARGS...]   run it (double-click in Firox
                                           Explorer or on the desktop, or
                                           ./PROGRAM.exe in a terminal)
+    firox-windows --compat PROGRAM        edit Proton settings or test a copied drive
+    firox-windows --check PROGRAM         report GPU, Vulkan, runtime and launch log
+    firox-windows --components            install Windows components in the selected drive
     firox-windows --panel                 Windows Programs settings and tools
     firox-windows --prefix PATH PROGRAM   run in the specified C: drive
     firox-windows --apps                  browse installed Windows Start Menu shortcuts
@@ -57,10 +60,15 @@ import json
 import os
 import shutil
 import shlex
+import re
 import signal
 import subprocess
 import sys
 import time
+import threading
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/firox/python"))
+import firox_proton as profiles
 
 HOME = os.path.expanduser("~")
 DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
@@ -91,7 +99,7 @@ def environment():
     # ("runinprefix"). Cost: umu looks for the service for ~5 s before the
     # first program of a session starts.
     env.setdefault("UMU_CONTAINER_NSENTER", "1")
-    return env
+    return profiles.apply_env(env, env["WINEPREFIX"])
 
 
 def ge_versions():
@@ -100,7 +108,8 @@ def ge_versions():
         import re
         nums = re.findall(r"\d+", os.path.basename(path))
         return [int(n) for n in nums]
-    return sorted(glob.glob(os.path.join(PROTONS, "GE-Proton*")), key=key, reverse=True)
+    return sorted((p for p in glob.glob(os.path.join(PROTONS, "GE-Proton*")) if (Path(p) / "proton").is_file()),
+                  key=key, reverse=True)
 
 
 def shared_container(env):
@@ -136,8 +145,8 @@ def host_wanted(env):
             and os.path.isfile(SLEEPER))
 
 
-def host_state():
-    prefix = os.path.realpath(environment()["WINEPREFIX"])
+def host_state(prefix=None):
+    prefix = os.path.realpath(prefix or os.environ.get("WINEPREFIX", PREFIX))
     if prefix == os.path.realpath(PREFIX):
         return HOST_STATE
     key = hashlib.sha256(os.fsencode(prefix)).hexdigest()[:16]
@@ -161,6 +170,18 @@ def write_host(data):
     with open(tmp, "w") as fh:
         json.dump(data, fh)
     os.replace(tmp, host_state())
+
+
+def observed_proton(log, requested):
+    if os.path.isabs(requested):
+        return requested
+    try:
+        with open(log, errors="replace") as stream:
+            header = stream.read(65536)
+    except OSError:
+        return ""
+    match = re.search(r"Running '([^'/]+)' using runtime", header)
+    return os.path.join(PROTONS, match.group(1)) if match else ""
 
 
 def host(at_login=False):
@@ -216,9 +237,9 @@ def host(at_login=False):
         if not state["proton"] and shared_container(env):
             # The Proton it ended up with: guests use the same one, so a newer
             # Proton-GE downloaded meanwhile can't meet this one's wineserver
-            gev = ge_versions()
-            state["proton"] = env["PROTONPATH"] if os.path.isabs(env["PROTONPATH"]) else (gev[0] if gev else "")
-            write_host(state)
+            state["proton"] = observed_proton(log.name, env["PROTONPATH"])
+            if state["proton"]:
+                write_host(state)
         if bus is not None and bus.is_closed():           # logged out
             stop()
     try:
@@ -238,7 +259,7 @@ def ensure_host(env, progress=None):
     me = os.path.abspath(sys.argv[0]) if os.path.isfile(sys.argv[0]) else "firox-windows"
     if not read_host():
         try:
-            subprocess.Popen([me, "--host"], start_new_session=True, stdin=subprocess.DEVNULL,
+            subprocess.Popen([me, "--host"], env=env, start_new_session=True, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             return False
@@ -400,11 +421,27 @@ def browse_apps(panel=False):
         store.clear()
         shared = environment()["WINEPREFIX"]
         prefixes = [shared] + sorted(glob.glob(os.path.join(DATA, "firox", "windows-prefixes", "*")))
+        listed = set()
         for prefix in dict.fromkeys(prefixes):
             for label, path in installed_apps(prefix):
                 if prefix != shared:
                     label += " (" + Path(prefix).name.rsplit("-", 1)[0] + ")"
                 store.append((label, path, prefix))
+                listed.add((path, prefix))
+        # A kept test can install additional shortcuts in its copied drive.
+        # Show those alongside the app, without repeating every copied link.
+        for ref in sorted((profiles.root() / "apps").glob("*.json")):
+            entry = profiles.read(ref)
+            source, program, drive = (entry.get(k) for k in ("source", "program", "prefix"))
+            if not all((source, program, drive)) or not os.path.isdir(drive):
+                continue
+            if (program, source) not in listed:
+                store.append((Path(program).stem, program, source))
+                listed.add((program, source))
+            for label, path in installed_apps(drive):
+                if not os.path.exists(profiles.mapped(path, drive, source)) and (path, drive) not in listed:
+                    store.append((f"{label} ({Path(program).stem})", path, drive))
+                    listed.add((path, drive))
         if panel:
             details.set_text(subprocess.check_output([me, "--status"], text=True).strip())
         update()
@@ -414,6 +451,30 @@ def browse_apps(panel=False):
         if it is not None:
             subprocess.Popen([me, "--prefix", model[it][2], model[it][1]], start_new_session=True)
 
+    def configure_selected(_):
+        model, it = selection.get_selected()
+        if it is not None:
+            subprocess.Popen([me, "--prefix", model[it][2], "--compat", model[it][1]])
+
+    configure = Gtk.Button(label="Compatibility…")
+    configure.connect("clicked", configure_selected)
+    buttons.add(configure)
+    configure.set_sensitive(False)
+    selection.connect("changed", lambda sel: configure.set_sensitive(sel.count_selected_rows() > 0))
+    if panel:
+        def choose_file(_):
+            picker = Gtk.FileChooserDialog(title="Choose a Windows program", transient_for=window,
+                                           action=Gtk.FileChooserAction.OPEN)
+            picker.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK)
+            if picker.run() == Gtk.ResponseType.OK:
+                subprocess.Popen([me, "--compat", picker.get_filename()])
+            picker.destroy()
+        browse = Gtk.Button(label="Configure a file…")
+        browse.connect("clicked", choose_file)
+        buttons.add(browse)
+        manage = Gtk.Button(label="Components…")
+        manage.connect("clicked", lambda _: subprocess.Popen([me, "--components"]))
+        tools.add(manage)
     selection.connect("changed", lambda sel: launch.set_sensitive(sel.count_selected_rows() > 0))
     launch.set_sensitive(False)
     refresh.connect("clicked", reload)
@@ -433,7 +494,8 @@ def command(path, args):
     """What to ask umu to run for this file."""
     low = path.lower()
     if low.endswith(".lnk"):
-        return ["start.exe", "/unix", path] + args
+        wait = ["/wait"] if os.environ.get("FIROX_PROTON_TRIAL") else []
+        return ["start.exe", *wait, "/unix", path] + args
     if low.endswith(".msi"):
         return ["msiexec", "/i", path] + args
     if low.endswith((".bat", ".cmd")):
@@ -522,7 +584,7 @@ def offer_shortcuts(entries, prefix):
     dlg.destroy()
 
 
-def run(path, args):
+def run(path, args, log_key=None):
     if not shutil.which(UMU):
         dialog("error", "Can't run Windows programs",
                "umu-launcher isn't installed, so Windows programs can't run with Proton-GE.")
@@ -561,7 +623,7 @@ def run(path, args):
         if data and data.get("proton") and env["PROTONPATH"] in ("GE-Proton", "UMU-Proton"):
             env["PROTONPATH"] = data["proton"]      # the host's Proton, not a newer download
     prefix = env["WINEPREFIX"]
-    watch_shortcuts = name.lower().endswith((".exe", ".msi")) and bool(
+    watch_shortcuts = not os.environ.get("FIROX_PROTON_TRIAL") and name.lower().endswith((".exe", ".msi")) and bool(
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     before = set(installed_apps(prefix)) if watch_shortcuts else set()
     if tty():
@@ -577,6 +639,8 @@ def run(path, args):
         # records the session's output with the same retention as desktop runs.
         with launch_log(name) as out:
             fcntl.flock(out, fcntl.LOCK_EX)
+            if log_key:
+                profiles.write(Path(LOGS) / "latest" / log_key, out.name)
             code = subprocess.call(["script", "--quiet", "--return", "--flush", "--command",
                                     shlex.join(argv), out.name], env=dict(env, SHELL="/bin/sh"), cwd=cwd)
         if code == 0 and watch_shortcuts:
@@ -585,10 +649,13 @@ def run(path, args):
         return code
     with launch_log(name) as out:
         log = out.name
+        if log_key:
+            profiles.write(Path(LOGS) / "latest" / log_key, log)
         fcntl.flock(out, fcntl.LOCK_EX)
         out.write(f"firox-windows: {' '.join(argv)}\n  WINEPREFIX={env['WINEPREFIX']} "
                   f"PROTONPATH={env['PROTONPATH']} GAMEID={env['GAMEID']} "
-                  f"PROTON_ENABLE_WAYLAND={env['PROTON_ENABLE_WAYLAND']}\n\n")
+                  f"PROTON_ENABLE_WAYLAND={env['PROTON_ENABLE_WAYLAND']} "
+                  f"PROTON_USE_WINED3D={env.get('PROTON_USE_WINED3D', 'default')}\n\n")
         out.flush()
         started = time.time()
         try:
@@ -631,7 +698,11 @@ def tool(args):
     if not shutil.which(UMU):
         print("umu-launcher isn't installed", file=sys.stderr)
         return 127
-    return subprocess.run([UMU] + args, env=environment()).returncode
+    env = environment()
+    host = host_record(env["WINEPREFIX"])
+    if os.path.isabs(host):
+        env["PROTONPATH"] = host
+    return subprocess.run([UMU] + args, env=env).returncode
 
 
 def status():
@@ -651,6 +722,201 @@ def status():
         else:
             print(f"Shared container: {'running (new programs join it)' if shared_container(env) else 'not running'}")
     print(f"umu-launcher: {shutil.which(UMU) or 'not installed'}")
+    return 0
+
+
+def compatibility_report(program, source):
+    import firox_gpu
+    cards = [f"GPU: {gpu.name} (kernel driver: {gpu.driver})" for gpu in firox_gpu.find()]
+    effective = profiles.current(program, source)
+    selected = profiles.options(effective).get("build") or os.environ.get("PROTONPATH", "GE-Proton")
+    recorded = host_record(effective)
+    latest = profiles.read(Path(LOGS) / "latest" / profiles.app_key(program, source))
+    if latest and not Path(latest).is_file():
+        latest = "Previous log expired"
+    return "\n".join([f"Program: {program}", f"C: drive: {effective}", f"Selected Proton: {selected}",
+                      f"Running host: {recorded}", f"Latest launch log: {latest or 'No recorded launch'}",
+                      *cards, profiles.vulkan_report(RUNTIME)])
+
+
+def host_record(prefix):
+    try:
+        state = profiles.read(Path(host_state(prefix)))
+        os.kill(state["pid"], 0)
+        return state.get("proton") or "build not reported yet"
+    except (KeyError, OSError):
+        return "Unmanaged host (build unknown)" if shared_container({"WINEPREFIX": prefix}) else "No Firox host running"
+
+
+def busy(parent, title, operation):
+    from gi.repository import GLib, Gtk
+    dlg = Gtk.Dialog(title=title, transient_for=parent, modal=True, deletable=False)
+    spinner = Gtk.Spinner(margin=12)
+    dlg.get_content_area().add(spinner)
+    dlg.get_content_area().add(Gtk.Label(label=title, margin=8))
+    spinner.start()
+    dlg.show_all()
+    result = []
+    def worker():
+        try:
+            result.append(operation())
+        except Exception as error:
+            result.append(error)
+        GLib.idle_add(dlg.response, Gtk.ResponseType.OK)
+    threading.Thread(target=worker, daemon=True).start()
+    dlg.run()
+    dlg.destroy()
+    if isinstance(result[0], Exception):
+        raise result[0]
+    return result[0]
+
+
+def component_history(prefix):
+    key = hashlib.sha256(os.fsencode(os.path.realpath(prefix))).hexdigest()
+    return Path(STATE, "firox", "components", key + ".log")
+
+
+def install_components(verbs, prefix):
+    env = environment()
+    host = host_record(prefix)
+    if os.path.isabs(host):
+        env["PROTONPATH"] = host
+    history = component_history(prefix)
+    history.parent.mkdir(parents=True, exist_ok=True)
+    with launch_log("winetricks") as out, history.open("a") as entry:
+        fcntl.flock(entry, fcntl.LOCK_EX)
+        fcntl.flock(out, fcntl.LOCK_EX)
+        stamp = time.strftime("%Y-%m-%d %H:%M")
+        entry.write(f"{stamp}  {shlex.join(verbs)}  started  {out.name}\n")
+        entry.flush()
+        try:
+            code = subprocess.call([UMU, "winetricks", *verbs], env=env, stdout=out, stderr=subprocess.STDOUT)
+        except OSError as err:
+            out.write(str(err))
+            code = 127
+        entry.write(f"{time.strftime('%Y-%m-%d %H:%M')}  {shlex.join(verbs)}  exit {code}  {out.name}\n")
+    prune_logs()
+    return code, out.name
+
+
+def components(prefix):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    prefix = os.path.abspath(prefix)
+    history = component_history(prefix)
+    dlg = Gtk.Dialog(title="Windows components")
+    dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+    dlg.add_button("Install", Gtk.ResponseType.OK)
+    box = dlg.get_content_area()
+    box.set_border_width(12)
+    box.set_spacing(8)
+    box.add(Gtk.Label(label=f"C: drive: {prefix}", selectable=True, wrap=True))
+    choose = Gtk.ComboBoxText()
+    for verb, name in (("corefonts", "Microsoft core fonts"), ("vcrun2022", "Visual C++ 2015–2022 runtime"),
+                       ("d3dcompiler_47", "Direct3D compiler 47")):
+        choose.append(verb, name)
+    choose.set_active(0)
+    box.add(choose)
+    details = Gtk.Label(xalign=0, selectable=True, wrap=True)
+    def refresh():
+        try:
+            with history.open("rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 4096))
+                entries = fh.read().decode(errors="replace").splitlines()[-8:]
+        except FileNotFoundError:
+            entries = []
+        details.set_text("\n".join(entries) or "No component operations recorded for this drive.")
+    refresh()
+    box.add(details)
+    dlg.show_all()
+    while dlg.run() == Gtk.ResponseType.OK:
+        verb = choose.get_active_id()
+        code, log = busy(dlg, "Installing " + verb, lambda: install_components([verb], prefix))
+        if code:
+            dialog("error", "Component installation failed", f"{verb} exited with code {code}.", log=log)
+        refresh()
+        dlg.show_all()
+    dlg.destroy()
+    return 0
+
+
+def compatibility_settings(program, source, args):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    current = profiles.current(program, source)
+    previous = profiles.options(current)
+    if not os.path.isfile(profiles.mapped(program, source, current)):
+        raise ValueError(f"Program unavailable: {program}")
+    dlg = Gtk.Dialog(title="Windows app compatibility")
+    dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+    dlg.add_button("Apply", Gtk.ResponseType.OK)
+    box = dlg.get_content_area()
+    box.set_border_width(12)
+    box.set_spacing(8)
+    box.add(Gtk.Label(label=f"{program}\nC: drive: {current}", selectable=True, wrap=True))
+    controls = {}
+    for key, label, values in (("build", "Proton version", ge_versions()), ("display", "Window system", ["Wayland", "XWayland"]),
+                               ("renderer", "Direct3D 9–11 renderer", ["DXVK", "WineD3D"])):
+        row = Gtk.Box(spacing=8)
+        row.pack_start(Gtk.Label(label=label, xalign=0), True, True, 0)
+        combo = Gtk.ComboBoxText()
+        combo.append("auto", "Automatic")
+        for value in values:
+            combo.append(value, os.path.basename(value))
+        selected = previous.get(key)
+        if selected and selected not in values:
+            combo.append(selected, os.path.basename(selected) + " (missing)")
+        combo.set_active_id(selected or "auto")
+        row.add(combo)
+        box.add(row)
+        controls[key] = combo
+    reset = Gtk.Button(label="Reset to defaults")
+    reset.connect("clicked", lambda _: [combo.set_active_id("auto") for combo in controls.values()])
+    box.add(reset)
+    for label, number in (("Test with selected version…", 1), ("Run compatibility check", 2), ("Manage components…", 3)):
+        btn = Gtk.Button(label=label)
+        btn.connect("clicked", lambda _, answer=number: dlg.response(answer))
+        box.add(btn)
+    dlg.show_all()
+    while True:
+        response = dlg.run()
+        if response == 2:
+            report = busy(dlg, "Checking graphics and Proton", lambda: compatibility_report(program, source))
+            latest = profiles.read(Path(LOGS) / "latest" / profiles.app_key(program, source))
+            dialog("info", "Compatibility check", report, log=latest if latest and Path(latest).is_file() else None)
+            continue
+        if response == 3:
+            subprocess.Popen([os.path.abspath(sys.argv[0]), "--prefix", current, "--components"])
+            continue
+        if response not in (1, Gtk.ResponseType.OK):
+            break
+        settings = {key: combo.get_active_id() for key, combo in controls.items() if combo.get_active_id() != "auto"}
+        if response == Gtk.ResponseType.OK and settings == previous:
+            break
+        if not dialog("question", "Copy this app’s C: drive?",
+                      f"Close apps writing to {current} before continuing. Firox will copy that drive for this app. "
+                      "Files outside the drive, including linked home folders, remain shared.", ok="Copy drive"):
+            continue
+        candidate = busy(dlg, "Copying the C: drive", lambda: profiles.copy_drive(current, settings))
+        kept = False
+        try:
+            if response == 1:
+                target = profiles.mapped(program, source, candidate)
+                code = busy(dlg, "Waiting for the test program to close", lambda: subprocess.call(
+                    [os.path.abspath(sys.argv[0]), "--prefix", str(candidate), "--trial-run", target, *args]))
+                if not dialog("question", "Keep this tested drive?",
+                              f"The test launcher exited with code {code}. Close any remaining test windows. "
+                              "Keep switches this app to the tested drive. Cancel discards the copy.", ok="Keep"):
+                    continue
+            profiles.save(program, source, current, candidate)
+            kept = True
+            break
+        finally:
+            if not kept:
+                shutil.rmtree(candidate.parent)
+    dlg.destroy()
     return 0
 
 
@@ -687,9 +953,33 @@ def main():
     if args[0] == "--winecfg":
         return tool(["winecfg"])
     if args[0] == "--winetricks":
-        return tool(["winetricks"] + args[1:])
-    return run(args[0], args[1:])
+        code = tool(["winetricks"] + args[1:])
+        history = component_history(environment()["WINEPREFIX"])
+        history.parent.mkdir(parents=True, exist_ok=True)
+        with history.open("a") as entry:
+            entry.write(f"{time.strftime('%Y-%m-%d %H:%M')}  {shlex.join(args[1:])}  exit {code}\n")
+        return code
+    prefix = os.environ.get("WINEPREFIX", PREFIX)
+    if args[0] in ("--compat", "--check") and len(args) > 1:
+        program = os.path.abspath(args[1])
+        if args[0] == "--check":
+            print(compatibility_report(program, prefix))
+            return 0
+        return compatibility_settings(program, prefix, args[2:])
+    if args[0] == "--components":
+        return components(prefix)
+    if args[0] == "--trial-run" and len(args) > 1:
+        os.environ.update(FIROX_PROTON_TRIAL="1", FIROX_WINDOWS_HOST="0", UMU_CONTAINER_NSENTER="0")
+        return run(args[1], args[2:])
+    program = os.path.abspath(args[0])
+    effective = profiles.current(program, prefix)
+    os.environ["WINEPREFIX"] = effective
+    return run(profiles.mapped(program, prefix, effective), args[1:], profiles.app_key(program, prefix))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        dialog("error", "Windows Programs", str(err))
+        sys.exit(1)
