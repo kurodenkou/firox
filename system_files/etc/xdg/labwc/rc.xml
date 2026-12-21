@@ -58,6 +58,9 @@
 
   <keyboard>
     <default />
+    <keybind key="A-Tab"><action name="NextWindow" /></keybind>
+    <keybind key="A-S-Tab"><action name="PreviousWindow" /></keybind>
+    <keybind key="W-a"><action name="ToggleMaximize" /></keybind>
     <repeatRate>25</repeatRate>
     <repeatDelay>600</repeatDelay>
 

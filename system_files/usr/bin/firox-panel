@@ -44,7 +44,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, "/usr/lib/firox/python")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib/firox/python"))
 import firox_a11y  # noqa: E402
 
 CANT_RUN = 3
@@ -62,6 +62,7 @@ try:
     gi.require_version("GdkPixbuf", "2.0")
     gi.require_version("GtkLayerShell", "0.1")
     from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell  # noqa: E402
+    import firox_workspace
     import firox_toplevels  # noqa: E402
     import firox_monitors  # noqa: E402
     from firox_toplevels import Toplevels  # noqa: E402
@@ -468,6 +469,7 @@ class Apps:
     def find(self, app_id):
         if not app_id:
             return None
+        app_id, _ = firox_workspace.window_identity(app_id)
         for cand in (app_id, app_id.lower()):
             try:
                 info = Gio.DesktopAppInfo.new(cand + ".desktop")
@@ -678,7 +680,7 @@ class Taskbar(Gtk.Box):
     def refresh(self, windows, grouping):
         groups = {}      # key -> [windows], in the order the first window opened
         for w in windows:
-            key = ("g", w.app_id) if grouping and w.app_id else ("w", w.seq)
+            key = ("g", firox_workspace.window_identity(w.app_id)[0]) if grouping and w.app_id else ("w", w.seq)
             groups.setdefault(key, []).append(w)
         # A "group" of one is shown as that window's own button
         wanted = []
@@ -1784,6 +1786,19 @@ class Bar(Gtk.Window):
         row.pack_start(self.ql_sep, False, False, 0)
         self.fill_ql()
 
+        self.workspace = Gtk.Button()
+        self.workspace.set_no_show_all(True)
+        self.workspace.set_tooltip_text("Switch workspace")
+        self.workspace.set_relief(Gtk.ReliefStyle.NONE)
+        def workspace_menu(button):
+            menu = Gtk.Menu()
+            for handle, info in panel.toplevels.workspaces.items():
+                menu.append(menu_item(info["name"], lambda h=handle: panel.toplevels.switch_workspace(h),
+                                      bold=info["active"]))
+            panel.keep(menu)
+            popup_menu(menu, button, Gtk.get_current_event())
+        self.workspace.connect("clicked", workspace_menu)
+        row.pack_start(self.workspace, False, False, 0)
         self.taskbar = Taskbar(panel, self)
         row.pack_start(self.taskbar, True, True, 0)
 
@@ -2124,7 +2139,24 @@ class Panel:
     def refresh(self):
         windows = self.toplevels.ordered()
         bars = list(self.bars.values())
+        desks = self.toplevels.workspaces.values()
+        active = next((d["name"] for d in desks if d["active"]), "")
+        focused = next((w for w in windows if w.active), None)
+        if focused and firox_workspace.preferences().get("restore"):
+            app, token = firox_workspace.window_identity(focused.app_id)
+            if app in ("firox-terminal", "firox-explorer"):
+                output = next((self.toplevels.outputs[o]["name"] for o in focused.outputs
+                               if o in self.toplevels.outputs), "")
+                focus = dict(workspace=active, output=output, title=focused.title)
+                if (token, focus) != getattr(self, "_last_focus", None):
+                    firox_workspace.write(firox_workspace.RUNTIME / "focus.json", focus)
+                    if token:
+                        firox_workspace.write(firox_workspace.LIVE / (token + ".placement"),
+                                              dict(workspace=active, output=output))
+                    self._last_focus = token, focus
         for bar in bars:
+            bar.workspace.set_label(active or "Workspaces")
+            bar.workspace.set_visible(len(desks) > 1)
             bar.taskbar.refresh([w for w in windows if bar.matches(w, bars)], self.grouping)
         self.watch_fullscreen(windows)
 

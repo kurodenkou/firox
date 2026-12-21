@@ -47,6 +47,9 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Vte", "2.91")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte  # noqa: E402
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib/firox/python"))
+import firox_workspace
+
 APP_ID = "org.firox.Terminal"
 CFG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "firox")
 CONF = os.path.join(CFG_DIR, "terminal.conf")
@@ -1114,13 +1117,21 @@ def parse_args(args):
 
 class App(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+        restore_app_id = firox_workspace.app_id(APP_ID)
+        if restore_app_id != APP_ID:
+            GLib.set_prgname(restore_app_id)
+        super().__init__(application_id=restore_app_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE
                          | Gio.ApplicationFlags.NON_UNIQUE)
 
     def do_command_line(self, cmdline):
-        opts = parse_args(cmdline.get_arguments()[1:])
+        args = cmdline.get_arguments()[1:]
+        restore = args[:1] == ["--restore-folders"]
+        opts = parse_args([] if restore else args)
         win = Terminal(self)
-        if opts["ssh"]:
+        if restore:
+            for path in args[1:] or [cmdline.get_cwd()]:
+                win.new_tab(cwd=path)
+        elif opts["ssh"]:
             win.new_tab(conn=find_connection(opts["ssh"]))
         else:
             win.new_tab(argv=opts["argv"], cwd=opts["cwd"] or cmdline.get_cwd(), title=opts["title"],
@@ -1132,6 +1143,11 @@ class App(Gtk.Application):
         if opts.get("fullscreen"):
             win.fullscreen()
         win.present()
+        def folders():
+            pages = (win.notebook.get_nth_page(i) for i in range(win.notebook.get_n_pages()))
+            return [tab.current_dir() for page in pages if (tab := win.tabs.get(page))
+                    and tab.conn is None and not tab.argv]
+        firox_workspace.track(win, "terminal", folders)
         return 0
 
 

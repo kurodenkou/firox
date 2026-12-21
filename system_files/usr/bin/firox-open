@@ -19,6 +19,10 @@ verb="${1:-}"
 shift || true
 
 case "$verb" in
+    logoff|shutdown|reboot) firox-desktop-settings checkpoint ;;
+esac
+
+case "$verb" in
     # --- places ---------------------------------------------------------
     computer)   files computer:/// ;;
     home)       files "$HOME" ;;

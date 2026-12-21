@@ -49,6 +49,8 @@ import firox_wallpaper  # noqa: E402
 
 # (icon, title, description, argv). Shown in alphabetical order of title.
 APPLETS = [
+    ("preferences-desktop-display", "Workspaces and Session", "Name desktops and reopen folders and terminal tabs at login", ["firox-desktop-settings"]),
+    ("preferences-desktop-keyboard-shortcuts", "Keyboard Shortcuts", "Search and change desktop key bindings", ["firox-desktop-settings", "shortcuts"]),
     ("wine-launcher", "Windows Programs", "Installed apps, Proton version, C: drive, Wine settings and recent logs", ["firox-windows", "--panel"]),
     ("preferences-desktop-display", "Display", "Main display, resolution, scaling and multiple monitors",
      ["@display"]),

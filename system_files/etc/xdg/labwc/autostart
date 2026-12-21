@@ -126,6 +126,7 @@ firox-gadgets start >/dev/null 2>&1 &
 
 # Your startup programs (Settings > Startup Programs, ~/.config/autostart),
 # once the taskbar's notification area is up for their icons
+( sleep 4; firox-desktop-settings restore ) &
 ( sleep 4; firox-startup run ) >/dev/null 2>&1 &
 
 # One-time per-user setup (folders, web app runtime, welcome tip)

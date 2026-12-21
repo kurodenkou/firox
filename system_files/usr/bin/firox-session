@@ -29,6 +29,7 @@ done
 # firox-input writes labwc config with them into a folder that labwc checks
 # after ~/.config/labwc and before /etc/xdg/labwc
 export XDG_CONFIG_DIRS="$DATA/firox/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
+firox-desktop-settings begin
 firox-input apply --no-reload
 
 # Show the account picture on the login screen (if it changed)

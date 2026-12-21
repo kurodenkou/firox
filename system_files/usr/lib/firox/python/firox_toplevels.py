@@ -125,6 +125,9 @@ class Toplevels:
         self.outputs = {}          # WlOutput proxy -> {"x":, "y":, "name":}
         self.globals = {}          # registry name -> proxy
         self.seat = None
+        self.workspace_manager = None
+        self.workspaces = {}
+        self.workspace_groups = set()
         self.manager = None
         self.xdg_outputs = None
         self.xdg = {}              # WlOutput -> its xdg_output (kept alive)
@@ -156,6 +159,13 @@ class Toplevels:
         if interface == "zwlr_foreign_toplevel_manager_v1":
             self.manager = registry.bind(name, ZwlrForeignToplevelManagerV1, min(version, 3))
             self.manager.dispatcher["toplevel"] = self.on_toplevel
+        elif interface == "ext_workspace_manager_v1":
+            from firox_ext_workspace import ExtWorkspaceManagerV1
+            manager = registry.bind(name, ExtWorkspaceManagerV1, 1)
+            self.workspace_manager = manager
+            manager.dispatcher["workspace_group"] = self.on_workspace_group
+            manager.dispatcher["workspace"] = self.on_workspace
+            manager.dispatcher["done"] = lambda *_: self.changed()
         elif interface == "wl_seat" and self.seat is None:
             self.seat = registry.bind(name, WlSeat, min(version, 7))
         elif interface == "zxdg_output_manager_v1":
@@ -169,6 +179,29 @@ class Toplevels:
             out.dispatcher["name"] = lambda o, n: self.outputs.get(o, {}).update(name=n)
             if self.xdg_outputs is not None:
                 self.watch_position(out)
+
+    def on_workspace_group(self, _manager, group):
+        self.workspace_groups.add(group)
+        def removed(group):
+            self.workspace_groups.discard(group)
+            group.destroy()
+        group.dispatcher["removed"] = removed
+
+    def on_workspace(self, _manager, handle):
+        info = self.workspaces[handle] = {"name": "", "active": False}
+        handle.dispatcher["name"] = lambda _, name: info.update(name=name)
+        handle.dispatcher["state"] = lambda _, state: info.update(active=bool(state & 1))
+        def removed(handle):
+            self.workspaces.pop(handle, None)
+            handle.destroy()
+        handle.dispatcher["removed"] = removed
+
+    def switch_workspace(self, handle):
+        if handle in self.workspaces:
+            def switch():
+                handle.activate()
+                self.workspace_manager.commit()
+            self._do(switch)
 
     def watch_position(self, out):
         """Where the monitor sits in the desktop (the logical position GTK

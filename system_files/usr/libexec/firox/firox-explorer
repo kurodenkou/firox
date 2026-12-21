@@ -46,7 +46,7 @@ import threading
 import time
 import urllib.parse
 
-sys.path.insert(0, "/usr/lib/firox/python")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../../lib/firox/python"))
 
 import gi  # noqa: E402
 
@@ -59,6 +59,8 @@ import firox_files
 import firox_mounts  # noqa: E402
 
 HOME = os.path.expanduser("~")
+import firox_workspace
+
 APP_ID = "org.firox.Explorer"
 ICON_SIZE_BIG, ICON_SIZE_SMALL = 48, 16
 ATTRS = ",".join(["standard::name", "standard::display-name", "standard::icon", "standard::type",
@@ -2859,7 +2861,10 @@ def GObjectInt64():
 
 class App(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+        restore_app_id = firox_workspace.app_id(APP_ID)
+        if restore_app_id != APP_ID:
+            GLib.set_prgname(restore_app_id)
+        super().__init__(application_id=restore_app_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE
                          | Gio.ApplicationFlags.NON_UNIQUE)
 
     def do_command_line(self, cmdline):
@@ -2869,12 +2874,17 @@ class App(Gtk.Application):
         args = cmdline.get_arguments()[1:]
         find = bool(args) and args[0] == "--find"
         connect = bool(args) and args[0] == "--connect"
-        if find or connect:
+        restore = args[:1] == ["--restore-folders"]
+        if restore or find or connect:
             args = args[1:]
         target = args[0] if args else HOME
-        if target.startswith("file://") or "://" not in target:
+        if not restore and (target.startswith("file://") or "://" not in target):
             target = os.path.abspath(os.path.expanduser(urllib.parse.unquote(target.replace("file://", ""))))
         win = Explorer(self, target)
+        if restore:
+            for path in args[1:]:
+                win.new_tab(path)
+        firox_workspace.track(win, "explorer", lambda: [t.current.get_path() for t in win.tabs() if t.current])
         if find:
             win.find_files()
         if connect:
